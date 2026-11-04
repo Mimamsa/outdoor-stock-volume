@@ -1,0 +1,47 @@
+# 室外料堆程式參考文件。 / Outdoor stockpile source reference.
+# 於 repository 根目錄執行：doxygen Doxyfile / Run from the repository root.
+PROJECT_NAME           = "室外料堆體積估算 / Outdoor Stock Volume"
+PROJECT_BRIEF          = "點雲處理、料面重建與體積估算 / Cloud processing, completion and volume estimation"
+OUTPUT_DIRECTORY       = build/doxygen
+# 目前系統 Doxygen 的繁中介面翻譯會觸發版本警告；導覽用英文，內容保留繁中。
+# Use English navigation to avoid the installed translator warning; content remains Traditional Chinese.
+OUTPUT_LANGUAGE        = English
+INPUT_ENCODING         = UTF-8
+INPUT                  = src
+FILE_PATTERNS          = *.h *.cpp
+RECURSIVE              = YES
+
+# 包含內部輔助函數、私有成員與測試。 / Include internal helpers, private members and tests.
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+EXTRACT_ANON_NSPACES   = YES
+HIDE_UNDOC_MEMBERS      = NO
+FULL_PATH_NAMES        = NO
+
+# 公開契約以標頭為準；實作與 Lambda 註解仍可從原始碼頁面閱讀。
+# Headers define API contracts; implementation/lambda notes remain in source pages.
+# Doxygen 將函數內的 @param 誤歸到外層函數，因此這兩組只供原始碼閱讀。
+# Doxygen associates local @param blocks with enclosing functions, so keep these source-only.
+ENABLED_SECTIONS        =
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+STRIP_CODE_COMMENTS    = NO
+REFERENCES_RELATION    = YES
+REFERENCED_BY_RELATION = YES
+
+# HTML 與 XML 不需 Graphviz 或 LaTeX；XML 可供覆蓋檢查。
+# HTML/XML need neither Graphviz nor LaTeX; XML supports coverage inspection.
+GENERATE_HTML          = YES
+GENERATE_XML           = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+
+# 不忽略參數遺漏或錯誤。 / Do not ignore missing or incorrect parameter documentation.
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = YES
+WARN_LOGFILE           = build/doxygen/warnings.log

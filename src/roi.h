@@ -1,0 +1,73 @@
+/**
+ * @file roi.h
+ * @brief 單料堆 ROI 與有實測支撐的小料堆邊界恢復。 / Single-pile ROI and supported small-pile margin recovery.
+ * @details 中文為主，英文對照；除另註外，座標與長度皆為公尺。
+ * Chinese-first bilingual documentation; coordinates and lengths are in meters unless stated otherwise.
+ */
+#pragma once
+#include "cloud.h"
+#include <array>
+#include <vector>
+#include <set>
+#include <cstdint>
+
+/** @brief 單一料堆 XY 格網 ROI，單位公尺；孔洞納入範圍不會產生新點。
+ * Single-pile XY raster ROI in meters; including an enclosed hole never synthesizes measurements.
+ */
+struct RoiOptions {
+    bool enabled=true,excludeObjects=true,adaptiveCore=true;
+    double cellSize=.5,minHeight=.4,keepHeight=.15;
+    size_t minPointsPerCell=3;
+    double bridgeDistance=1.,coreRadius=3.,margin=1.,minArea=10.;
+    double minRecoveryArea=.75; // Measured continuous lobe support, m²; at least three cells.
+};
+/** @brief XY 遮罩、細緻坡腳成員與邊界統計；不產生量測點。 / XY mask, fine-toe membership and boundary statistics; never synthesizes observations. */
+struct RoiResult {
+    bool valid=false;
+    QString error;
+    double cellSize=.5,x0=0,y0=0,area=0,missingArea=0;
+    size_t width=0,height=0,pointCount=0,seedCells=0,eligibleSeedCells=0;
+    double requestedCoreRadius=0,usedCoreRadius=0;
+    bool coreAdapted=false;
+    std::vector<unsigned char> mask; // 1 footprint, 2 empty, 3 wall-contact, 4 measured-only fine fringe.
+    static constexpr double fringeSpacing=.1;
+    std::set<std::array<float,3>> fringePoints;
+    std::set<std::array<int64_t,2>> fringeFootprint;
+    std::shared_ptr<const WallReport> contactWalls;
+    std::shared_ptr<ObjectReport> objects;
+    double supportX=0,supportY=0;
+    size_t contactCells=0;
+    size_t lowCells=0; // Measured low-height fringe recovered around an adapted core.
+    std::vector<std::array<float,4>> boundary; // x1,y1,x2,y2 at Z=0.
+    Point low{},high{};
+    /** @brief 判斷 XY 是否落入 ROI，不依賴顯示點數。 / Test XY membership independent of preview sampling.
+     * @param[in] x 查詢 X 座標（m）。 / Query X coordinate (m).
+     * @param[in] y 查詢 Y 座標（m）。 / Query Y coordinate (m).
+     * @return true 表示通過對應 XY 或實測點成員檢查；無效或域外為 false。 / True for accepted XY or observed-point membership; false if invalid or outside.
+     */
+    bool contains(double x,double y) const;
+    /** @brief 實測點使用實際高度檢查靠牆區。 / Height-aware measured-point membership.
+     * @param[in] point 查詢點，XYZ 單位公尺。 / Query point, XYZ in meters.
+     * @return true 表示通過對應 XY 或實測點成員檢查；無效或域外為 false。 / True for accepted XY or observed-point membership; false if invalid or outside.
+     */
+    bool contains(const Point& point) const;
+};
+/** @brief 對已地面歸零點雲，以離地支撐、閉運算、主連通區與封閉孔洞取得單一料堆 ROI。
+ * Extract a single-pile ROI from ground-normalized points using elevated support, closing,
+ * largest supported component, and enclosed-hole inclusion. No semantic guarantee or hole interpolation.
+ * Invalid/oversized/unsupported inputs return an invalid ROI; callers retain the unfiltered cloud.
+ * @param[in] points 完整來源點雲（m），保留供幾何限制，不受預覽抽樣影響。 / Full source cloud (m), retained for geometric constraints and independent of preview sampling.
+ * @param[in] options 此階段設定；長度為公尺，角度另註。 / Stage options; lengths in meters unless otherwise specified.
+ * @param[in] walls 有限牆面報告；指標為 nullptr 時不使用牆限制。 / Finite-wall report; a null pointer disables wall constraints.
+ * @return ROI 遮罩、邊界與統計；不適用時 valid=false 並附 error。 / ROI mask, boundary and statistics; invalid with error when unsupported.
+ */
+RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& options={},const WallReport* walls=nullptr);
+
+/** @brief 重建格網統計與量測包圍範圍，不修改來源點。
+ * @param[in] points 完整來源點雲（m），保留供幾何限制，不受預覽抽樣影響。 / Full source cloud (m), retained for geometric constraints and independent of preview sampling.
+ * @param[in,out] roi 既有 ROI，更新統計與邊界。 / Existing ROI whose statistics and boundary are refreshed.
+ * @param[in] keepHeight 納入料堆的最低離地高度（m）。 / Minimum retained pile height above ground (m).
+ * @par 輸出與副作用 / Output and effects
+ * 無回傳值；輸出為上述原地資料更新或物件／繪圖狀態變更。 / No return value; output is the in-place data or object/rendering state update described above.
+ */
+void refreshRoiStatistics(const std::vector<Point>& points,RoiResult& roi,double keepHeight);
