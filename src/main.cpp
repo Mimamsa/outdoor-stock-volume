@@ -503,8 +503,9 @@ int main(int argc,char** argv) {
     parser.addOption({"fill-sections","缺測面截面平直化強度（0..1；0 保留先前張力曲面）","strength","0.5"});
     parser.addOption({"fill-max-distance","補償至實測的格網路徑距離上限（m，1..40）","meters","20"});
     parser.addOption({"validate-completion","額外遮擋連續側坡以驗證補償"});
+    parser.addOption({"no-neighbor-separation","停用有實測低谷證據的鄰堆分隔"});
     parser.addOption({"no-wall-links","停用牆面端點直線補接"});
-    parser.addOption({"wall-max-gap","推估牆線最大補接長度（m，1..150）","meters","60"});
+    parser.addOption({"wall-max-gap","推估牆線最大補接長度（m，1..150）","meters","80"});
     parser.addOption({"no-walls","停用牆面偵測與 ROI 牆面屏障"});
     parser.addOption({"no-object-filter","停用 ROI 中疑似工程車／剛性物件排除"});
     parser.addOption({"no-roi","停用自動單一料堆 ROI"});
@@ -544,6 +545,7 @@ int main(int argc,char** argv) {
     bool wallGapOk=false;walls.maxGap=parser.value("wall-max-gap").toDouble(&wallGapOk);
     if(!wallGapOk||!std::isfinite(walls.maxGap)||walls.maxGap<1||walls.maxGap>150){std::cerr<<"Invalid wall gap limit\n";return 1;}
     RoiOptions roi;roi.enabled=!parser.isSet("no-roi");roi.excludeObjects=!parser.isSet("no-object-filter");roi.adaptiveCore=!parser.isSet("fixed-roi-core");
+    roi.separateNeighbors=!parser.isSet("no-neighbor-separation");
     bool heightOk=false,bridgeOk=false,coreOk=false;
     roi.minHeight=parser.value("roi-height").toDouble(&heightOk);
     roi.coreRadius=parser.value("roi-core-radius").toDouble(&coreOk);
@@ -582,6 +584,7 @@ int main(int argc,char** argv) {
             if(c.roi) {
                 if(c.roi->valid)std::cout<<"  ROI: "<<c.roi->pointCount<<" points; area "<<c.roi->area<<" m2; unmeasured "<<c.roi->missingArea<<" m2; contact cells recovered "<<c.roi->contactCells<<"; seed cells "<<c.roi->seedCells<<"; core radius "<<c.roi->usedCoreRadius<<" m"<<(c.roi->coreAdapted?" (adapted)":"")<<"\n";
                 else std::cout<<"  ROI unavailable: "<<c.roi->error.toStdString()<<"\n";
+                if(c.roi->neighborExcludedCells)std::cout<<"  ROI neighbor exclusion: "<<c.roi->neighborRemovedCells<<" ROI cells removed; "<<c.roi->neighborExcludedCells<<" forbidden cells; elevated threshold "<<c.roi->neighborHeightThreshold<<" m\n";
                 if(c.roi->lowCells)std::cout<<"  ROI low-height recovery: "<<c.roi->lowCells<<" measured cells\n";
                 if(!c.roi->fringePoints.empty())std::cout<<"  ROI fine boundary: "<<c.roi->fringePoints.size()<<" measured points / "<<c.roi->fringeFootprint.size()<<" fine cells\n";
             }
@@ -595,7 +598,8 @@ int main(int argc,char** argv) {
             if(c.completion) {
                 const auto& f=*c.completion;
                 if(f.valid)std::cout<<"  completion: "<<f.modelName.toStdString()<<"; anchors "<<f.anchors<<"; median fit error "<<f.fitMedianError<<" m; local "<<f.local.size()<<"; model "<<f.model.size()<<"; enclosed model fill "<<f.enclosedModelCells<<"; small gaps "<<f.smallGapLocalPoints<<" local + "<<f.smallGapModelPoints<<" model; large gaps "<<f.largeGapPatches<<" patches / "<<f.largeGapPoints<<" points; wall seam "<<f.wallSeamPoints<<" points; unknown "<<f.unknownCells<<"; peak hypotheses "<<f.peakLow<<".."<<f.peakHigh<<" m; applied tension "<<f.appliedTension<<"; section straightening "<<fill.sectionStraightening<<"\n";
-                else std::cout<<"  completion unavailable: "<<f.error.toStdString()<<"\n";
+                if(f.valid&&(f.allocatedCells>fill.maxCells||f.fineTiles))std::cout<<"  completion resources: "<<f.activeCells<<" active / "<<f.allocatedCells<<" allocated coarse cells; fine tiles "<<f.fineTiles<<"\n";
+                else if(!f.valid)std::cout<<"  completion unavailable: "<<f.error.toStdString()<<"\n";
                 if(f.reposeApplied) {
                     std::cout<<"  repose: "<<f.reposeAngle<<" deg; ";
                     if(f.measuredRepose.valid)std::cout<<"measured median "<<f.measuredRepose.angle<<" deg; IQR "<<f.measuredRepose.lowerQuartile<<".."<<f.measuredRepose.upperQuartile<<" deg; ";
@@ -817,10 +821,12 @@ int main(int argc,char** argv) {
             if(c->roi){const auto& r=*c->roi;info<<(r.valid?QString("ROI：%1 點 · %2 m² · 無量測 %3 m²").arg(qulonglong(r.pointCount)).arg(r.area,0,'f',2).arg(r.missingArea,0,'f',2):"ROI："+r.error);
                 if(r.objects)info<<QString("物件排除：%1 個 · %2 點").arg(qulonglong(r.objects->candidates.size())).arg(qulonglong(r.objects->removedPoints));}
             if(c->roi)info<<QString("ROI 核心半徑：指定 %1 m · 實際 %2 m%3 · 可用種子 %4 格").arg(c->roi->requestedCoreRadius,0,'f',2).arg(c->roi->usedCoreRadius,0,'f',2).arg(c->roi->coreAdapted?"（小料堆自動調整）":"").arg(qulonglong(c->roi->eligibleSeedCells));
+            if(c->roi&&c->roi->neighborExcludedCells)info<<QString("鄰堆分隔：移除 %1 個 ROI 格 · 禁止補償 %2 格 · 核心高度 %3 m").arg(qulonglong(c->roi->neighborRemovedCells)).arg(qulonglong(c->roi->neighborExcludedCells)).arg(c->roi->neighborHeightThreshold,0,'f',2);
             if(c->roi&&c->roi->lowCells)info<<QString("低矮料面恢復：%1 個量測格").arg(qulonglong(c->roi->lowCells));
             if(c->roi&&!c->roi->fringePoints.empty())info<<QString("細緻坡腳恢復：%1 個實測點 · %2 個 0.1 m 細格").arg(qulonglong(c->roi->fringePoints.size())).arg(qulonglong(c->roi->fringeFootprint.size()));
             if(c->completion){const auto& f=*c->completion;
                 if(f.valid){info<<QString("補償：局部 %1 點 · 模型 %2 點 · %3 · 擬合誤差 %4 m · 頂高假說 %5–%6 m（推估）").arg(qulonglong(f.local.size())).arg(qulonglong(f.model.size())).arg(f.modelName).arg(f.fitMedianError,0,'f',3).arg(f.peakLow,0,'f',2).arg(f.peakHigh,0,'f',2);
+                    if(f.fineTiles||f.allocatedCells>fill.maxCells)info<<QString("補償格網：有效 %1／配置 %2 格 · 細補償 %3 塊").arg(qulonglong(f.activeCells)).arg(qulonglong(f.allocatedCells)).arg(qulonglong(f.fineTiles));
                     info<<QString("模型料面平直化：有效張力 %1／截面強度 %2").arg(f.appliedTension,0,'f',3).arg(fill.sectionStraightening,0,'f',2);
                     if(f.reposeApplied)info<<QString("安息角側坡上限：%1° · 過陡格 %2 · 平頂保留 %3 格 · 超限 RMS %4 → %5").arg(f.reposeAngle,0,'f',2).arg(qulonglong(f.reposeSlopeCells)).arg(qulonglong(f.reposeTopCells)).arg(f.reposeExcessBefore,0,'f',4).arg(f.reposeExcessAfter,0,'f',4);
                     else if(!f.reposeNote.isEmpty())info<<"安息角重建："+f.reposeNote;

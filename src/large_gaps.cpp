@@ -82,7 +82,9 @@ void completeLargeGaps(const std::vector<Point>& points,const RoiResult& roi,Com
         // upper height must agree with the independently solved surface.
         if(roi.contains(measured))c.z=measured.z;else c.hidden=measured.z;
     }
-    for(const auto* group:{&result.local,&result.model})for(const auto& p:*group){int j=index(p.x,p.y);if(j>=0){auto& c=cells[size_t(j)];if(c.measured.empty()&&!c.hard)c.z=p.z;}}
+    for(const auto* group:{&result.local,&result.model})for(const auto& p:*group){int j=index(p.x,p.y);if(j>=0){auto& c=cells[size_t(j)];// 已通過獨立插值驗證的 ROI 漏點補償可作凍結邊界，避免重複補同一格。
+        // Previously validated estimates over omitted observations form a frozen rim, avoiding duplicate fills.
+        if(!c.hard&&(c.measured.empty()||(std::isfinite(c.hidden)&&std::abs(p.z-c.hidden)<=.6)))c.z=p.z;}}
     // Freeze the rim before any new estimate. A component touching a barrier or
     // the exterior is never closed by inventing a convex footprint.
     std::vector<int> variable(n,-1);

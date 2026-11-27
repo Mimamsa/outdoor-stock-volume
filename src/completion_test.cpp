@@ -67,6 +67,11 @@ int main(){try {
     CompletionOptions coarseOnly;coarseOnly.smallGaps=false;coarseOnly.largeGaps=false;coarseOnly.wallSeams=false;
     auto result=completePile(input,roi,nullptr,coarseOnly);
     require(result.valid,"complete truncated top and missing side");
+    require(result.allocatedCells>result.activeCells,"bbox contains inactive cells outside the actual surface");
+    auto bounded=coarseOnly;bounded.maxCells=(result.allocatedCells+result.activeCells)/2;
+    auto compact=completePile(input,roi,nullptr,bounded);
+    require(compact.valid&&compact.activeCells<=bounded.maxCells&&compact.allocatedCells>bounded.maxCells,"resource budget counts the supported surface instead of empty bounding cells");
+    require(compact.model.size()==result.model.size()&&compact.local.size()==result.local.size(),"active-domain budgeting preserves reconstruction resolution");
     require(!result.local.empty()&&!result.model.empty(),"separate local and model-supported completion");
     double centerHeight=-1;size_t back=0;std::map<std::pair<int,int>,bool> occupied;
     for(const auto& p:input)occupied[{int(std::floor(p.x/.25)),int(std::floor(p.y/.25))}]=true;

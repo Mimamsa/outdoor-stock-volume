@@ -32,6 +32,10 @@ struct CompletionResult {
     double reposeAngle=0,reposeExcessBefore=0,reposeExcessAfter=0;
     size_t reposeSlopeCells=0,reposeTopCells=0;
     QString reposeNote;
+    /** @brief 粗格網配置數與有效域格數。 / Allocated coarse cells and active-domain cells. */
+    size_t allocatedCells=0,activeCells=0;
+    /** @brief 大範圍細補償實際執行的分塊數。 / Executed fine-completion tile count. */
+    size_t fineTiles=0;
     size_t anchors=0,unknownCells=0,enclosedModelCells=0; // Enclosed model-disagreement cells restored for estimation.
     size_t smallGapLocalPoints=0,smallGapModelPoints=0;
     size_t largeGapPoints=0,largeGapPatches=0,wallSeamPoints=0;

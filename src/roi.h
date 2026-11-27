@@ -15,7 +15,7 @@
  * Single-pile XY raster ROI in meters; including an enclosed hole never synthesizes measurements.
  */
 struct RoiOptions {
-    bool enabled=true,excludeObjects=true,adaptiveCore=true;
+    bool enabled=true,excludeObjects=true,adaptiveCore=true,separateNeighbors=true;
     double cellSize=.5,minHeight=.4,keepHeight=.15;
     size_t minPointsPerCell=3;
     double bridgeDistance=1.,coreRadius=3.,margin=1.,minArea=10.;
@@ -29,6 +29,16 @@ struct RoiResult {
     size_t width=0,height=0,pointCount=0,seedCells=0,eligibleSeedCells=0;
     double requestedCoreRadius=0,usedCoreRadius=0;
     bool coreAdapted=false;
+    /** @brief 有實測低谷證據的鄰堆流域，補償亦不得進入。 / Neighbor basins supported by observed valleys, also forbidden to completion. */
+    std::vector<unsigned char> neighborExclusion;
+    size_t neighborExcludedCells=0,neighborRemovedCells=0;
+    double neighborHeightThreshold=0;
+    /** @brief 判斷位置是否位於已排除鄰堆。 / Test an excluded neighboring basin.
+     * @param[in] x X 座標（m）。 / X coordinate (m).
+     * @param[in] y Y 座標（m）。 / Y coordinate (m).
+     * @return true 表示該格禁止納入料堆及補償。 / True forbids inclusion and completion in the cell.
+     */
+    bool excludesNeighbor(double x,double y) const;
     std::vector<unsigned char> mask; // 1 footprint, 2 empty, 3 wall-contact, 4 measured-only fine fringe.
     static constexpr double fringeSpacing=.1;
     std::set<std::array<float,3>> fringePoints;

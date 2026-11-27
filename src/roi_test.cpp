@@ -5,7 +5,9 @@
  * Chinese-first bilingual documentation; coordinates and lengths are in meters unless stated otherwise.
  */
 #include "roi.h"
+#include "completion.h"
 #include <cmath>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 /**
@@ -27,6 +29,72 @@ static void require(bool value,const char* text){if(!value)throw std::runtime_er
  */
 static void add(std::vector<Point>& points,int x,int y,float z=2) {
     for(int j=0;j<4;++j)points.push_back({float(x*.5+.1+j*.03),float(y*.5+.1),z,8});
+}
+/** @brief 建立主料堆、鄰堆及可控制的低谷量測。 / Build a primary pile, neighbor and controllable measured saddle.
+ * @param[in] valley 連接區高度（m）；負值表示沒有掃到。 / Connecting height (m), negative for unobserved.
+ * @param[in] neighbor 是否加入鄰堆。 / Whether to include the neighboring mound.
+ * @return 含強度標記的合成公尺制點雲。 / Synthetic point cloud in meters with intensity tags.
+ */
+static std::vector<Point> adjacentScene(double valley,bool neighbor=true) {
+    std::vector<Point> points;
+    for(int x=-32;x<33;++x)for(int y=-52;y<49;++y){double px=x*.5+.1,py=y*.5+.1;
+        double main=8*(1-(px*px+(py-10)*(py-10))/144.);
+        double other=neighbor?4*(1-(px*px+(py+16)*(py+16))/49.):-1.;
+        bool connection=std::abs(px)<6&&py>=-10&&py<0;
+        double z=std::max({0.,main,other});if(connection){if(valley<0)continue;z=std::max(z,valley);}
+        for(int k=0;k<4;++k)points.push_back({float(px+k*.03),float(py),float(z),7});
+    }
+    return points;
+}
+/** @brief 驗證相鄰料堆排除、量測低谷與補償屏障。 / Test adjacent-pile separation, observed valleys and completion barriers.
+ * @par 輸入 / Input
+ * 使用有／無低谷及旋轉平移的合成量測。 / Synthetic observations with/without saddles and rigid transforms.
+ * @par 輸出 / Output
+ * 無回傳值；條件失敗時拋出 runtime_error。 / No return; throws runtime_error on failure.
+ */
+static void checkNeighbors() {
+    for(double angle:{0.,.63}) {
+        auto points=adjacentScene(.45);auto original=points;
+        /** @cond LOCAL_CALLBACKS
+         * @brief 對測試座標套用共同剛體變換。 / Apply a shared test rigid transform.
+         * @param[in] x 原 X（m）。 / Original X (m).
+         * @param[in] y 原 Y（m）。 / Original Y (m).
+         * @return 旋轉平移後的 XY。 / Rotated and translated XY.
+         * @endcond
+         */
+        auto xy=[&](double x,double y){return std::array<double,2>{1000+std::cos(angle)*x-std::sin(angle)*y,-700+std::sin(angle)*x+std::cos(angle)*y};};
+        for(auto& p:points){auto a=xy(p.x,p.y);p.x=float(a[0]);p.y=float(a[1]);}
+        RoiOptions options;auto legacy=options;legacy.separateNeighbors=false;
+        auto before=extractPileRoi(points,legacy),after=extractPileRoi(points,options);
+        auto main=xy(0,10),neighbor=xy(0,-16),shoulder=xy(8,10);
+        require(before.valid&&before.contains(neighbor[0],neighbor[1]),"low broad connection reproduces neighboring-pile inclusion");
+        require(after.valid&&after.neighborRemovedCells>0&&after.neighborExcludedCells>0,"observed low saddle separates a broad neighboring core");
+        require(after.contains(main[0],main[1])&&after.contains(shoulder[0],shoulder[1]),"primary summit and shoulders remain selected");
+        require(!after.contains(neighbor[0],neighbor[1])&&after.excludesNeighbor(neighbor[0],neighbor[1]),"neighbor becomes an explicit reconstruction exclusion");
+        require(!after.excludesNeighbor(NAN,0)&&!after.excludesNeighbor(1e9,1e9),"exclusion lookup handles invalid and exterior coordinates");
+        for(size_t i=0;i<points.size();++i)require(points[i].z==original[i].z&&points[i].intensity==7,"separation never edits observed heights or intensity");
+        if(angle==0.) {
+            // 在主體內另加一個禁區，確保細補洞也不能把排除格補回。
+            // Add an internal probe exclusion to exercise fine-hole barriers as well.
+            auto guarded=after;
+            for(size_t y=0;y<guarded.height;++y)for(size_t x=0;x<guarded.width;++x){double px=guarded.x0+(x+.5)*guarded.cellSize,py=guarded.y0+(y+.5)*guarded.cellSize;
+                if(px>1001&&px<1003&&py>-692&&py<-690)guarded.neighborExclusion[y*guarded.width+x]=1;
+            }
+            auto completion=completePile(points,guarded);
+            require(completion.valid,"primary mound remains reconstructible after neighbor separation");
+            for(const auto* group:{&completion.local,&completion.model})for(const auto& p:*group)
+                require(!guarded.excludesNeighbor(p.x,p.y),"coarse, local and model completion cannot reenter an excluded basin");
+        }
+    }
+    auto noValley=extractPileRoi(adjacentScene(2.));
+    require(noValley.valid&&noValley.neighborExclusion.empty(),"high continuous saddle is not interpreted as a separating ground valley");
+    auto unseen=extractPileRoi(adjacentScene(-1.));
+    require(unseen.valid&&unseen.neighborExclusion.empty(),"unobserved gaps are never evidence of low ground");
+    auto single=extractPileRoi(adjacentScene(0.,false));
+    require(single.valid&&single.neighborExclusion.empty(),"a single broad mound is unchanged by neighbor competition");
+    auto small=adjacentScene(.45);for(auto& p:small){p.x*=.2f;p.y*=.2f;p.z*=.15f;}
+    auto smallRoi=extractPileRoi(small);
+    require(smallRoi.valid&&smallRoi.neighborExclusion.empty(),"small low mounds retain the existing adaptive recovery policy");
 }
 /**
  * @brief 執行 roi 模組的合成回歸測試，失敗時印出原因。 / Run synthetic regression checks for roi, printing the failure reason.
@@ -183,5 +251,6 @@ int main(){try {
     auto invalid=options;invalid.cellSize=0;require(!extractPileRoi(ring,invalid).valid,"invalid options rejected");
     std::vector<Point> extreme{{-1e7f,0,2},{1e7f,0,2}};
     require(!extractPileRoi(extreme).valid,"oversized grid rejected safely");
+    checkNeighbors();
     std::cout<<"ROI holes, exterior gaps, bridge, negative coordinates, support and bounds passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

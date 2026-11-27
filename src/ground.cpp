@@ -96,8 +96,10 @@ GroundPlane estimateGround(const std::vector<Point>& points) {
         Eigen::Vector2d slopes=cov.ldlt().solve(rhs);best={slopes.x(),slopes.y(),mean.z()-slopes.dot(mean.head<2>())};
     }
     size_t below;evaluate(best,result.inliers,below);result.supportRatio=double(result.inliers)/candidates.size();result.belowRatio=double(below)/candidates.size();
-    if(result.inliers<30||result.supportRatio<.15||result.belowRatio>.2||std::hypot(best.x(),best.y())>maxSlope||!best.allFinite()) {
-        result.error="找不到足夠支撐的低位地平面；保留原座標";return result;
+    if(result.inliers<30||result.supportRatio<.10||result.belowRatio>.2||std::hypot(best.x(),best.y())>maxSlope||!best.allFinite()) {
+        result.error=QString("低位地平面未通過檢查：支撐 %1/%2（%3%，需至少 10% 且 30 點）；平面下方 %4%（最多 20%）；坡度 %5°（最多 20°）；保留原座標")
+            .arg(qulonglong(result.inliers)).arg(qulonglong(result.candidates)).arg(result.supportRatio*100,0,'f',2)
+            .arg(result.belowRatio*100,0,'f',2).arg(std::atan(std::hypot(best.x(),best.y()))*180/std::acos(-1.),0,'f',2);return result;
     }
     double squared=0,scale=std::sqrt(1+best.x()*best.x()+best.y()*best.y());
     for(const auto& p:candidates){double d=(p.z()-best.x()*p.x()-best.y()*p.y()-best.z())/scale;if(std::abs(d)<=tolerance)squared+=d*d;}

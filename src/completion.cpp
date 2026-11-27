@@ -5,6 +5,7 @@
  * Chinese-first bilingual documentation; coordinates and lengths are in meters unless stated otherwise.
  */
 #include "completion.h"
+#include "completion_tiles.h"
 #include "small_gaps.h"
 #include "large_gaps.h"
 #include "wall_seams.h"
@@ -214,8 +215,10 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
     double ymin=std::max(best.p[1]-ry,double(roi.low.y)-o.maxExtrapolation),ymax=std::min(best.p[1]+ry,double(roi.high.y)+o.maxExtrapolation);
     double x0=std::floor(xmin/step)*step-step,y0=std::floor(ymin/step)*step-step;
     double wf=std::ceil((xmax-x0)/step)+2,hf=std::ceil((ymax-y0)/step)+2;
-    if(wf<3||hf<3||wf*hf>double(o.maxCells)){result.error="補償格網超出資源上限，未產生補點";return result;}
-    size_t w=size_t(wf),h=size_t(hf),n=w*h;
+    // 矩形配置另設硬上限；有效料面預算在屏障與連通域選擇後檢查。
+    // Cap rectangular allocation separately; check the surface budget after barriers and component selection.
+    if(!std::isfinite(wf)||!std::isfinite(hf)||wf<3||hf<3||wf*hf>1000000){result.error="補償格網超出資源上限，未產生補點";return result;}
+    size_t w=size_t(wf),h=size_t(hf),n=w*h;result.allocatedCells=n;
     /**
      * @cond LOCAL_CALLBACKS
      * @brief 將 XY 轉為列優先格網索引。 / Map XY to a row-major grid index.
@@ -246,7 +249,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
     std::vector<unsigned char> active(n),seen(n),wall(n);
     for(size_t i=0;i<n;++i) {
         auto xy=position(i);prior[i]=best.height(xy.x(),xy.y());
-        if(roi.objects&&roi.objects->blocksXY(xy.x(),xy.y())){wall[i]=1;continue;}
+        if(roi.excludesNeighbor(xy.x(),xy.y())||(roi.objects&&roi.objects->blocksXY(xy.x(),xy.y()))){wall[i]=1;continue;}
         auto& zs=cells[i].z;
         if(!zs.empty()){size_t k=(zs.size()-1)*4/5;std::nth_element(zs.begin(),zs.begin()+k,zs.end());observed[i]=zs[k];}
         Point surface{float(xy.x()),float(xy.y()),float(std::isfinite(observed[i])?observed[i]:prior[i])};
@@ -275,6 +278,8 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
         for(size_t k=0;k<queue.size();++k){size_t i=queue[k];auto xy=position(i);support+=std::isfinite(observed[i])&&roi.contains(Point{float(xy.x()),float(xy.y()),float(observed[i])});for(int j:neighbors(i))if(j>=0&&active[size_t(j)]&&!seen[size_t(j)]){seen[size_t(j)]=1;queue.push_back(size_t(j));}}
         if(support>bestSupport){bestSupport=support;selected=queue;}
     }
+    result.activeCells=selected.size();
+    if(selected.size()>o.maxCells){result.error="補償有效域超出資源上限，未產生補點";return result;}
     if(bestSupport<50){result.error="重建占地缺乏連續實測支撐";return result;}
     active.assign(n,0);for(size_t i:selected)active[i]=1;
     std::queue<size_t> pending;
@@ -485,7 +490,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
          * @endcond
          */
         auto blocked=[&](double x,double y) {
-            if(roi.objects&&roi.objects->blocksXY(x,y))return true;
+            if(roi.excludesNeighbor(x,y)||(roi.objects&&roi.objects->blocksXY(x,y)))return true;
             int j=index(x,y);if(j<0)return false;size_t k=size_t(j);
             return wall[k]||rejected[k]||(std::isfinite(observed[k])&&observed[k]<.25);
         };
@@ -505,7 +510,17 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
             if(j>=0&&active[size_t(j)])return true;
             return !modelDominated&&roi.contains(p);
         };
-        completeSmallGaps(points,roi,result,blocked,accept);
+        runFineCompletion(points,roi,result,2.,FineCompletionStage::Small,
+            /** @cond LOCAL_CALLBACKS
+             * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
+             * @param[in] source 分塊量測（m）。 / Tile observations (m).
+             * @param[in] region 保留全域成員規則的分塊 ROI。 / Tile ROI retaining global membership rules.
+             * @param[in,out] target 附加推估點及局部統計。 / Appended estimates and tile statistics.
+             * @par 輸出 / Output
+             * 無回傳值；使用捕獲的全域屏障回呼。 / No return value; uses captured global barriers.
+             * @endcond
+             */
+            [&](const std::vector<Point>& source,const RoiResult& region,CompletionResult& target){completeSmallGaps(source,region,target,blocked,accept);});
     }
     if(o.largeGaps) {
         /**
@@ -519,7 +534,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
          * @endcond
          */
         auto blocked=[&](double x,double y) {
-            if(roi.objects&&roi.objects->blocksXY(x,y))return true;
+            if(roi.excludesNeighbor(x,y)||(roi.objects&&roi.objects->blocksXY(x,y)))return true;
             int j=index(x,y);if(j<0)return false;size_t k=size_t(j);
             return wall[k]||rejected[k]||(std::isfinite(observed[k])&&observed[k]<.25);
         };
@@ -551,7 +566,17 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
             return p.z<=result.peakHigh+std::max(.5,fit.median*3)&&
                 (!walls||(!walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)&&!walls->isWallPoint(p)));
         };
-        completeLargeGaps(points,roi,result,o.maxExtrapolation,blocked,priorRange,accept);
+        runFineCompletion(points,roi,result,o.maxExtrapolation, FineCompletionStage::Large,
+            /** @cond LOCAL_CALLBACKS
+             * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
+             * @param[in] source 分塊量測（m）。 / Tile observations (m).
+             * @param[in] region 保留全域成員規則的分塊 ROI。 / Tile ROI retaining global membership rules.
+             * @param[in,out] target 附加推估點及局部統計。 / Appended estimates and tile statistics.
+             * @par 輸出 / Output
+             * 無回傳值；使用捕獲的全域屏障回呼。 / No return value; uses captured global barriers.
+             * @endcond
+             */
+            [&](const std::vector<Point>& source,const RoiResult& region,CompletionResult& target){completeLargeGaps(source,region,target,o.maxExtrapolation,blocked,priorRange,accept);});
     }
     if(o.wallSeams&&walls) {
         /**
@@ -565,13 +590,23 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
          * @endcond
          */
         auto blocked=[&](double x,double y) {
-            if(roi.objects&&roi.objects->blocksXY(x,y))return true;
+            if(roi.excludesNeighbor(x,y)||(roi.objects&&roi.objects->blocksXY(x,y)))return true;
             int j=index(x,y);if(j<0)return false;size_t k=size_t(j);
             // Coarse wall flags were evaluated at a different XY/Z. Seam repair
             // checks the actual interpolated 3-D segment against finite walls.
             return rejected[k]==1||(std::isfinite(observed[k])&&observed[k]<.25);
         };
-        completeWallSeams(points,roi,*walls,result,blocked);
+        runFineCompletion(points,roi,result,4.,FineCompletionStage::Seam,
+            /** @cond LOCAL_CALLBACKS
+             * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
+             * @param[in] source 分塊量測（m）。 / Tile observations (m).
+             * @param[in] region 保留全域成員規則的分塊 ROI。 / Tile ROI retaining global membership rules.
+             * @param[in,out] target 附加推估點及局部統計。 / Appended estimates and tile statistics.
+             * @par 輸出 / Output
+             * 無回傳值；使用捕獲的全域屏障回呼。 / No return value; uses captured global barriers.
+             * @endcond
+             */
+            [&](const std::vector<Point>& source,const RoiResult& region,CompletionResult& target){completeWallSeams(source,region,*walls,target,blocked);});
     }
     result.valid=true;return result;
 }

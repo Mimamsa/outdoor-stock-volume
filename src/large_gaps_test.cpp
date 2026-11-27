@@ -114,6 +114,22 @@ int main(){try {
      */
     [](const Point&){return true;});
     require(recovered.largeGapPoints>500,"enclosed ROI omission may be estimated when hidden measurement agrees with solved surface");
+    auto frozen=initial();frozen.model.push_back({.05f,.05f,float(height(.05,.05))});frozen.modelHeightRange.push_back({4,6});
+    completeLargeGaps(sparse,masked,frozen,20,
+    /** @cond LOCAL_CALLBACKS
+     * @brief 測試中不增加 XY 屏障。 / No additional test barrier.
+     * @return false，允許查詢位置。 / False, permitting the location.
+     * @endcond
+     */
+    [](double,double){return false;},prior,
+    /** @cond LOCAL_CALLBACKS
+     * @brief 測試中允許候選補點。 / Permit test estimates.
+     * @return true，保留候選。 / True, retaining candidates.
+     * @endcond
+     */
+    [](const Point&){return true;});
+    size_t frozenCount=0;for(const auto& p:frozen.model)if(p.x>=0&&p.x<.1&&p.y>=0&&p.y<.1)++frozenCount;
+    require(frozen.largeGapPoints>400&&frozenCount==1,"validated estimate over an omitted observation remains a frozen nonduplicate rim");
     sparse.back().z=2;auto disagree=initial();completeLargeGaps(sparse,masked,disagree,20,
     /**
      * @cond LOCAL_CALLBACKS

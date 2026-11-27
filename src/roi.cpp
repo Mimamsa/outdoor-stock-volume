@@ -14,6 +14,8 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <queue>
+#include <tuple>
 
 namespace {
 using Mask=std::vector<unsigned char>;
@@ -60,10 +62,110 @@ Mask morph(const Mask& input,size_t w,size_t h,int r,bool dilate) {
     for(size_t x=0;x<w;++x)line(horizontal,out,x,w,h);
     return out;
 }
+/** @brief 以較高核心競爭及實測低谷排除相鄰料堆，不改動量測。 / Exclude adjacent piles using elevated-core competition and observed valleys.
+ * @param[in] points 地面歸零的完整量測（m）。 / Complete ground-normalized observations (m).
+ * @param[in] o ROI 設定，距離單位公尺。 / ROI settings, distances in meters.
+ * @param[in,out] result ROI 幾何與排除統計。 / ROI geometry and exclusion statistics.
+ * @param[in] supported 閉運算支撐域。 / Closed support domain.
+ * @param[in] blocked 牆面硬屏障。 / Hard wall barriers.
+ * @param[in] measured 每格來源點數。 / Source counts per cell.
+ * @param[in] top 每格最高離地量測；無離地點為負無限。 / Highest elevated measurement per cell, negative infinity if absent.
+ * @param[in,out] selected 最終候選 ROI，移除有低谷證據的鄰堆流域。 / Candidate ROI; remove neighboring basins supported by valleys.
+ * @par 輸出 / Output
+ * 無回傳值；新增排除遮罩供後續補償共用，所有來源點保持不變。 / No return; adds a shared completion exclusion mask and leaves observations unchanged.
+ */
+void excludeNeighbors(const std::vector<Point>& points,const RoiOptions& o,RoiResult& result,
+    const Mask& supported,const Mask& blocked,const std::vector<uint32_t>& measured,
+    const std::vector<float>& top,Mask& selected) {
+    if(!o.separateNeighbors||result.coreAdapted||result.usedCoreRadius<1.)return;
+    const size_t w=result.width,h=result.height,n=w*h;
+    std::vector<float> heights;
+    for(size_t i=0;i<n;++i)if(selected[i]&&std::isfinite(top[i]))heights.push_back(top[i]);
+    if(heights.empty())return;
+    size_t q=(heights.size()-1)*9/10;std::nth_element(heights.begin(),heights.begin()+q,heights.end());
+    if(heights[q]<std::max(3.,4*o.minHeight))return;
+    const double threshold=std::max(2*o.minHeight,.15*heights[q]);
+    std::vector<uint32_t> highCount(n);
+    for(const auto& p:points)if(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&p.z>=threshold) {
+        size_t i=size_t(std::floor((p.y-result.y0)/o.cellSize))*w+size_t(std::floor((p.x-result.x0)/o.cellSize));++highCount[i];
+    }
+    Mask high(n);for(size_t i=0;i<n;++i)high[i]=!blocked[i]&&highCount[i]>=o.minPointsPerCell;
+    int bridge=int(std::ceil(o.bridgeDistance/o.cellSize));
+    int radius=int(std::ceil(std::max(1.,result.usedCoreRadius*.5)/o.cellSize));
+    auto cores=morph(morph(high,w,h,bridge,true),w,h,bridge,false);
+    cores=morph(morph(cores,w,h,radius,false),w,h,radius,true);
+    for(size_t i=0;i<n;++i)cores[i]=cores[i]&&supported[i]&&!blocked[i];
+    std::vector<int> coreLabel(n);std::vector<size_t> queue;
+    /** @brief 較高核心的實測支撐、主 ROI 重疊與形狀檢查。 / Elevated-core measured support, ROI overlap and shape validation. */
+    struct Core {size_t support=0,overlap=0;bool compact=false;};
+    std::vector<Core> groups(1);
+    for(size_t start=0;start<n;++start)if(cores[start]&&!coreLabel[start]) {
+        int id=int(groups.size());queue={start};coreLabel[start]=id;Core group;
+        double sx=0,sy=0,sxx=0,sxy=0,syy=0,ox=double(start%w),oy=double(start/w);
+        for(size_t k=0;k<queue.size();++k){size_t i=queue[k];
+            if(high[i]){++group.support;group.overlap+=selected[i]!=0;double x=double(i%w)-ox,y=double(i/w)-oy;sx+=x;sy+=y;sxx+=x*x;sxy+=x*y;syy+=y*y;}
+            for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){long long x=static_cast<long long>(i%w)+dx,y=static_cast<long long>(i/w)+dy;
+                if(x<0||y<0||x>=static_cast<long long>(w)||y>=static_cast<long long>(h))continue;
+                size_t j=size_t(y)*w+size_t(x);if(cores[j]&&!coreLabel[j]){coreLabel[j]=id;queue.push_back(j);}
+            }
+        }
+        if(group.support>=3){double count=double(group.support),xx=sxx/count-sx*sx/(count*count),yy=syy/count-sy*sy/(count*count),xy=sxy/count-sx*sy/(count*count);
+            double delta=std::hypot(xx-yy,2*xy),small=(xx+yy-delta)/2,large=(xx+yy+delta)/2;group.compact=small>1e-9&&large<=16*small;
+        }
+        groups.push_back(group);
+    }
+    // 至少兩個實際開運算核面積的量測支撐，不以填補出的面積湊門檻。
+    // Require measured support covering at least two actual opening-kernel areas, never inferred area.
+    const double kernelSide=(2*radius+1)*o.cellSize;
+    const double minArea=std::max(o.minArea,2*kernelSide*kernelSide);
+    int primary=0;size_t overlap=0;
+    for(size_t id=1;id<groups.size();++id)if(groups[id].compact&&groups[id].support*o.cellSize*o.cellSize>=minArea&&groups[id].overlap>overlap){primary=int(id);overlap=groups[id].overlap;}
+    if(!primary)return;
+    std::vector<int> owners(groups.size());owners[size_t(primary)]=1;int next=2;
+    for(size_t id=1;id<groups.size();++id)if(int(id)!=primary&&groups[id].compact&&groups[id].support*o.cellSize*o.cellSize>=minArea)owners[id]=next++;
+    if(next==2)return;
+    using Node=std::tuple<double,int,size_t>;
+    std::priority_queue<Node,std::vector<Node>,std::greater<Node>> pending;
+    std::vector<double> distance(n,std::numeric_limits<double>::infinity());std::vector<int> owner(n);
+    for(size_t i=0;i<n;++i)if(coreLabel[i]&&owners[size_t(coreLabel[i])]){owner[i]=owners[size_t(coreLabel[i])];distance[i]=0;pending.emplace(0,owner[i],i);}
+    while(!pending.empty()) {
+        auto [d,id,i]=pending.top();pending.pop();if(d!=distance[i]||id!=owner[i])continue;
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){if(!dx&&!dy)continue;
+            long long x=static_cast<long long>(i%w)+dx,y=static_cast<long long>(i/w)+dy;
+            if(x<0||y<0||x>=static_cast<long long>(w)||y>=static_cast<long long>(h))continue;
+            size_t j=size_t(y)*w+size_t(x);if(blocked[j]||(!supported[j]&&!selected[j]))continue;
+            if(dx&&dy&&(blocked[size_t(i/w)*w+size_t(x)]||blocked[size_t(y)*w+i%w]))continue;
+            double nd=d+(dx&&dy?std::sqrt(2.):1.);
+            if(nd<distance[j]-1e-9){distance[j]=nd;owner[j]=id;pending.emplace(nd,id,j);}
+        }
+    }
+    Mask low(n);for(size_t i=0;i<n;++i)low[i]=measured[i]>=o.minPointsPerCell&&top[i]<threshold*.6;
+    auto nearLow=morph(low,w,h,int(std::ceil(1./o.cellSize)),true);
+    std::vector<size_t> boundary(size_t(next),0),valley(size_t(next),0);
+    for(size_t i=0;i<n;++i)if(selected[i]&&owner[i]==1){int adjacent[8]{},count=0;
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){if(!dx&&!dy)continue;long long x=static_cast<long long>(i%w)+dx,y=static_cast<long long>(i/w)+dy;
+            if(x<0||y<0||x>=static_cast<long long>(w)||y>=static_cast<long long>(h))continue;
+            int id=owner[size_t(y)*w+size_t(x)];if(id>1&&std::find(adjacent,adjacent+count,id)==adjacent+count)adjacent[count++]=id;
+        }
+        for(int k=0;k<count;++k){++boundary[size_t(adjacent[k])];valley[size_t(adjacent[k])]+=nearLow[i]!=0;}
+    }
+    std::vector<bool> reject(size_t(next),false);bool split=false;
+    for(int id=2;id<next;++id)if(boundary[size_t(id)]>=std::max<size_t>(6,size_t(std::ceil(2./o.cellSize)))&&double(valley[size_t(id)])>=.6*boundary[size_t(id)]){reject[size_t(id)]=true;split=true;}
+    if(!split)return;
+    result.neighborExclusion.assign(n,0);result.neighborHeightThreshold=threshold;
+    for(size_t i=0;i<n;++i)if(owner[i]>1&&reject[size_t(owner[i])]){result.neighborExclusion[i]=1;++result.neighborExcludedCells;if(selected[i]){selected[i]=0;++result.neighborRemovedCells;}}
+    result.contactCells=std::count(selected.begin(),selected.end(),3);
+}
+
+}
+bool RoiResult::excludesNeighbor(double x,double y) const {
+    if(neighborExclusion.empty()||!std::isfinite(x)||!std::isfinite(y))return false;
+    double ix=std::floor((x-x0)/cellSize),iy=std::floor((y-y0)/cellSize);
+    return ix>=0&&iy>=0&&ix<double(width)&&iy<double(height)&&neighborExclusion[size_t(iy)*width+size_t(ix)];
 }
 bool RoiResult::contains(double x,double y) const {
     if(!valid||!std::isfinite(x)||!std::isfinite(y))return false;
-    if(objects&&objects->blocksXY(x,y))return false;
+    if(excludesNeighbor(x,y)||(objects&&objects->blocksXY(x,y)))return false;
     const double ix=std::floor((x-x0)/cellSize),iy=std::floor((y-y0)/cellSize);
     if(ix<0||iy<0||ix>=double(width)||iy>=double(height))return false;
     auto value=mask[size_t(iy)*width+size_t(ix)];
@@ -73,7 +175,7 @@ bool RoiResult::contains(double x,double y) const {
 }
 bool RoiResult::contains(const Point& point) const {
     if(!valid||!std::isfinite(point.x)||!std::isfinite(point.y)||!std::isfinite(point.z))return false;
-    if(objects&&objects->blocksXY(point.x,point.y))return false;
+    if(excludesNeighbor(point.x,point.y)||(objects&&objects->blocksXY(point.x,point.y)))return false;
     double x=std::floor((point.x-x0)/cellSize),y=std::floor((point.y-y0)/cellSize);
     if(x<0||y<0||x>=double(width)||y>=double(height))return false;
     auto value=mask[size_t(y)*width+size_t(x)];
@@ -360,6 +462,7 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
         }
         for(const auto& p:result.fringePoints){Point q{p[0],p[1],p[2]};selected[index(q)]=4;}
     }
+    excludeNeighbors(points,o,result,supported,blocked,measured,top,selected);
     result.mask=std::move(selected);
     refreshRoiStatistics(points,result,o.keepHeight);
     return result;

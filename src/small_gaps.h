@@ -7,8 +7,9 @@
 #pragma once
 #include "completion.h"
 #include <functional>
-/** @brief 以凍結支點的 0.1 m 局部曲面補細孔；不覆寫任一量測 XY 格。
- * Existing measured and coarse estimated anchors remain fixed; new points never seed further growth.
+/** @brief 以凍結支點的 0.1 m 局部曲面補細孔；不覆寫保留的量測 XY 格；ROI 漏點需獨立曲面相容才補。
+ * Existing rendered measurements and estimates stay fixed; omitted observations only validate independently fitted model points.
+ * New points never seed further growth.
  * blocked is a hard footprint barrier; accept also checks final height and whether support is model-dominated.
  * @param[in] points 完整來源點雲（m），保留供幾何限制，不受預覽抽樣影響。 / Full source cloud (m), retained for geometric constraints and independent of preview sampling.
  * @param[in] roi 地面歸零座標中的有效料堆 ROI。 / Valid pile ROI in the ground-normalized frame.

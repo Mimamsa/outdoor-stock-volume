@@ -15,7 +15,7 @@
  */
 struct WallOptions {
     bool enabled=true,connectGaps=true;
-    double maxGap=60.;
+    double maxGap=80.;
     double distance=.12,minHeight=1.5,minLength=6.;
 };
 /** @brief 有限牆片，inferred 區分實測支撐與端點補接；正規化平面 nx*x+ny*y+nz*z+d=0。

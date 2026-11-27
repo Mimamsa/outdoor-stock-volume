@@ -8,6 +8,7 @@
 #include "roi.h"
 #include "walls.h"
 #include <cmath>
+#include <algorithm>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -49,6 +50,18 @@ static RoiResult roiFor(){RoiResult r;r.valid=true;r.x0=r.y0=-2;r.width=r.height
  * @return 合成測試資料；不讀寫驗證點雲。 / Synthetic test data without reading or writing validation scans.
  */
 static CompletionResult initial(const RoiResult& roi){CompletionResult r;r.low=roi.low;r.high=roi.high;r.valid=true;return r;}
+/** @brief 測試用無屏障回呼。 / Test callback without barriers.
+ * @param[in] x X（m），未使用。 / X (m), unused.
+ * @param[in] y Y（m），未使用。 / Y (m), unused.
+ * @return false，允許查詢位置。 / False, permitting the location.
+ */
+static bool noBarrier(double x,double y){(void)x;(void)y;return false;}
+/** @brief 測試用候選接受回呼。 / Test candidate acceptance.
+ * @param[in] point 候選點（m），未使用。 / Candidate (m), unused.
+ * @param[in] model 模型分類，未使用。 / Model classification, unused.
+ * @return true，保留測試候選。 / True, retaining the test candidate.
+ */
+static bool allowEstimate(const Point& point,bool model){(void)point;(void)model;return true;}
 /**
  * @brief 執行 small_gaps 模組的合成回歸測試，失敗時印出原因。 / Run synthetic regression checks for small_gaps, printing the failure reason.
  * @par 輸入 / Input
@@ -189,5 +202,41 @@ int main(){try {
     [](const Point&,bool){return true;});
     require(model.smallGapLocalPoints==0&&model.smallGapModelPoints>100&&model.model.size()>base,"fine interpolation on inferred surface stays model-classified");
     require(model.modelHeightRange.size()==model.model.size(),"fine model points preserve one sensitivity range per estimate");
+    // ROI 漏掉的完整量測片段不能充當自己的支點，須由外圈獨立重建。
+    // An omitted measured patch must be reconstructed independently from the visible rim.
+    auto omittedRoi=roiFor();for(int y=2;y<6;++y)for(int x=2;x<6;++x)omittedRoi.mask[size_t(y)*8+size_t(x)]=0;
+    auto omittedPoints=scene(0),omittedOriginal=omittedPoints;auto omitted=initial(omittedRoi);
+    completeSmallGaps(omittedPoints,omittedRoi,omitted,noBarrier,allowEstimate);
+    require(omitted.model.size()>300,"recover a two-meter omitted patch using independent surrounding surface");
+    require(omitted.model.size()==omitted.modelHeightRange.size(),"omitted patch keeps model sensitivity ranges aligned");
+    for(const auto& p:omitted.model){require(!omittedRoi.contains(p),"retained measured cells are never duplicated");require(std::abs(p.z-height(p.x,p.y))<1e-4&&std::isnan(p.intensity),"omitted patch is an interpolated model, not a copied observation");}
+    for(size_t i=0;i<omittedPoints.size();++i)require(omittedPoints[i].x==omittedOriginal[i].x&&omittedPoints[i].y==omittedOriginal[i].y&&omittedPoints[i].z==omittedOriginal[i].z&&omittedPoints[i].intensity==omittedOriginal[i].intensity,"omitted observations stay unchanged");
+    auto interrupted=scene(0);interrupted.erase(std::remove_if(interrupted.begin(),interrupted.end(),
+    /** @cond LOCAL_CALLBACKS
+     * @brief 留下外圈可見料面及中心一個漏點。 / Retain the visible rim and one central omitted point.
+     * @param[in] p 候選量測（m）。 / Candidate measurement (m).
+     * @return true 表示移除中央片段中非中心的量測。 / True removes noncentral observations from the patch.
+     * @endcond
+     */
+    [&](const Point& p){return !omittedRoi.contains(p)&&!(p.x>=0&&p.x<.1&&p.y>=0&&p.y<.1);}),interrupted.end());
+    auto connected=initial(omittedRoi);completeSmallGaps(interrupted,omittedRoi,connected,noBarrier,allowEstimate);
+    bool bridge=false;for(const auto& p:connected.model)if(p.x>=.3&&p.x<.4&&p.y>=.3&&p.y<.4)bridge=true;
+    require(bridge,"bounded independent interpolation also bridges empty cells beside omitted observations");
+    auto conflicting=omittedPoints;for(auto& p:conflicting)if(!omittedRoi.contains(p))p.z+=1.;
+    auto conflict=initial(omittedRoi);completeSmallGaps(conflicting,omittedRoi,conflict,noBarrier,allowEstimate);
+    require(conflict.model.empty(),"hidden observations cannot pull the independent surface toward inconsistent heights");
+    auto omittedBlocked=initial(omittedRoi);completeSmallGaps(omittedPoints,omittedRoi,omittedBlocked,blocked,allowEstimate);
+    for(const auto& p:omittedBlocked.model)require(!blocked(p.x,p.y),"omitted repair respects object and wall footprints");
+    auto protectedPoints=omittedPoints;protectedPoints.push_back({.02f,.03f,0,9});protectedPoints.push_back({-.08f,.03f,6,9});
+    auto protectedResult=initial(omittedRoi);completeSmallGaps(protectedPoints,omittedRoi,protectedResult,noBarrier,allowEstimate);
+    for(const auto& p:protectedResult.model)require(!(p.x>=-.1&&p.x<.1&&p.y>=0&&p.y<.1),"ground and multi-height hidden cells remain protected");
+    auto occupiedModel=initial(omittedRoi);occupiedModel.model.push_back({.05f,.05f,float(height(.05,.05))});occupiedModel.modelHeightRange.push_back({2,4});
+    completeSmallGaps(omittedPoints,omittedRoi,occupiedModel,noBarrier,allowEstimate);
+    size_t centerCount=0;for(const auto& p:occupiedModel.model)if(p.x>=0&&p.x<.1&&p.y>=0&&p.y<.1)++centerCount;
+    require(centerCount==1,"preexisting model cells are not duplicated when observations were omitted");
+    auto unsupported=initial(omittedRoi);std::vector<Point> hiddenOnly;
+    for(const auto& p:omittedPoints)if(!omittedRoi.contains(p))hiddenOnly.push_back(p);
+    completeSmallGaps(hiddenOnly,omittedRoi,unsupported,noBarrier,allowEstimate);
+    require(unsupported.model.empty()&&unsupported.local.empty(),"omitted points never seed or recursively grow their own estimates");
     std::cout<<"Small gaps: "<<result.smallGapLocalPoints<<" measured-supported and "<<model.smallGapModelPoints<<" model-supported fine points\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

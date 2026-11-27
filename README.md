@@ -77,7 +77,7 @@ cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ```
 
-主程式產生於 `build/pointcloud_compare`。目前有 14 組非 GUI 測試，涵蓋 PLY、去雜點、ROI、牆面、物件排除、補償與體積；真正的 OpenGL 視窗生命週期驗證需另外在桌面環境執行，方式見[流程文件的驗證說明](docs/pipeline.md#7-失敗與驗證的解讀)。
+主程式產生於 `build/pointcloud_compare`。目前有 16 組非 GUI 測試，涵蓋 PLY、去雜點、ROI、牆面、物件排除、補償與體積；真正的 OpenGL 視窗生命週期驗證需另外在桌面環境執行，方式見[流程文件的驗證說明](docs/pipeline.md#7-失敗與驗證的解讀)。
 
 ## 快速開始
 
@@ -158,13 +158,14 @@ GUI 指定目錄時只開啟排序後第一份 PLY，其餘檔案透過「開啟
 |---|---|---|
 | `--noise-radius` | 0.2 m | 原始點半徑去雜點搜尋距離 |
 | `--noise-min-neighbors` | 4 | 半徑內至少需要的其他點數 |
+| `--no-neighbor-separation` | 不設定 | 停用以高核心競爭及實測低谷進行的鄰堆分隔 |
 | `--roi-core-radius` | 3 m | ROI 核心篩選半徑；預設可依小料堆支撐自動縮小 |
 | `--fill-spacing` | 0.25 m | 粗補償 XY 格距，允許 0.15～1 m |
 | `--fill-max-distance` | 20 m | 補償距實測的格網路徑距離上限，允許 1～40 m |
 | `--fill-tension` | 0.5 | 料面平直化強度，允許 0～2；0 停用新增張力及截面平直化限制 |
 | `--fill-sections` | 0.5 | 截面平直化強度，允許 0～1；0 保留張力曲面、不加截面平直化 |
 | `--repose-angle` | 0（自動估計） | 從實測自由側坡估計參考角，或指定 5～65°；作柔性側坡上限 |
-| `--wall-max-gap` | 60 m | 推估牆端點最大補接長度，允許 1～150 m |
+| `--wall-max-gap` | 80 m | 推估牆端點最大補接路徑長度，轉折時以兩段總長檢查，允許 1～150 m |
 
 例如，檢查單份掃描的僅實測結果，或對照停用側坡限制後的平直料面：
 
@@ -205,6 +206,7 @@ AGENTS.md        專案協作與修改原則
 | 靠牆料面恢復與殘牆精修 | [wall_contact.md](docs/wall_contact.md) |
 | 未掃到牆段的端點補接 | [wall_links.md](docs/wall_links.md) |
 | 工程車／剛性物件排除 | [objects.md](docs/objects.md) |
+| 大範圍與稀疏側料面補償 | [sparse_completion.md](docs/sparse_completion.md) |
 | 整體形狀與殘差曲面補償 | [completion.md](docs/completion.md) |
 | 平頂與實測安息角側坡上限並行 | [repose_reconstruction.md](docs/repose_reconstruction.md) |
 | 模型料面／缺測截面平直化、強度與前後比對 | [flatter_completion.md](docs/flatter_completion.md) |
