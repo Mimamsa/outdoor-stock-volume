@@ -96,6 +96,49 @@ static void checkNeighbors() {
     auto smallRoi=extractPileRoi(small);
     require(smallRoi.valid&&smallRoi.neighborExclusion.empty(),"small low mounds retain the existing adaptive recovery policy");
 }
+/** @brief 驗證大料堆被開運算切掉的轉角側坡與牆狀長條。 / Test an eroded large-pile flank and thin attachments.
+ * @par 輸入 / Input
+ * 使用旋轉平移、連續側坡、缺測空白與多層量測。 / Rotated/translated flanks, unobserved gaps and mixed layers.
+ * @par 輸出 / Output
+ * 無回傳值；斷言失敗時拋出 runtime_error。 / No return; throws on failed assertions.
+ */
+static void checkLargeFlank() {
+    for(double angle:{0.,.63})for(bool mixed:{false,true})for(bool noisy:{false,true}) {
+        std::vector<Point> points;
+        for(int x=0;x<40;++x)for(int y=0;y<32;++y){
+            bool core=x<20&&y<20,flank=(x>=20&&y<6)||(x>=34&&y<32);
+            if(!core&&!flank)continue;
+            for(int a=0;a<4;++a)for(int b=0;b<4;++b){float px=x*.5f+.05f+a*.12f,py=y*.5f+.05f+b*.12f;
+                float z=1.5f+.02f*px+.01f*py;
+                points.push_back({px,py,z,8});if(mixed&&flank)points.push_back({px,py,z+1.5f,8});
+            }
+            if(noisy&&flank)for(int j=0;j<2;++j)points.push_back({x*.5f+.08f+j*.22f,y*.5f+.1f+j*.2f,20,2});
+        }
+        // A separate broad patch across measured empty ground must not be recovered.
+        for(int x=42;x<50;++x)for(int y=10;y<22;++y)for(int a=0;a<4;++a)for(int b=0;b<4;++b)
+            points.push_back({x*.5f+.05f+a*.12f,y*.5f+.05f+b*.12f,1.8f,8});
+        for(int x=40;x<42;++x)for(int y=0;y<32;++y)for(int a=0;a<4;++a)for(int b=0;b<4;++b)
+            points.push_back({x*.5f+.05f+a*.12f,y*.5f+.05f+b*.12f,0,8});
+        auto original=points;
+        for(auto& p:points){double x=p.x,y=p.y;p.x=float(1000+std::cos(angle)*x-std::sin(angle)*y);p.y=float(-700+std::sin(angle)*x+std::cos(angle)*y);}
+        auto roi=extractPileRoi(points);
+        double x=18,y=13,px=1000+std::cos(angle)*x-std::sin(angle)*y,py=-700+std::sin(angle)*x+std::cos(angle)*y;
+        require(roi.valid&&!roi.coreAdapted,"large flank retains full-size core selection");
+        RoiOptions conservative;conservative.recoverMeasuredBoundary=false;auto wallCore=extractPileRoi(points,conservative);
+        require(wallCore.valid&&!wallCore.contains(px,py),"preliminary wall evidence keeps the conservative core independently of final recovery");
+        require(roi.contains(px,py)!=mixed,"coherent corner flank survives beyond the old growth radius, mixed layers do not");
+        if(noisy&&!mixed){Point noise{18.08f,13.1f,20,2};double nx=noise.x,ny=noise.y;
+            noise.x=float(1000+std::cos(angle)*nx-std::sin(angle)*ny);noise.y=float(-700+std::sin(angle)*nx+std::cos(angle)*ny);
+            require(!roi.contains(noise),"robust recovery does not reintroduce the rejected high contaminant");
+            Point measured{noise.x,noise.y,1.5f+.02f*18.08f+.01f*13.1f,8};
+            require(roi.contains(measured),"surface band retains the supported measured layer in the contaminated cell");}
+        x=14;y=12;px=1000+std::cos(angle)*x-std::sin(angle)*y;py=-700+std::sin(angle)*x+std::cos(angle)*y;
+        require(!roi.contains(px,py),"recovered measured flanks do not fill exterior missing space with a hull");
+        x=23;y=8;px=1000+std::cos(angle)*x-std::sin(angle)*y;py=-700+std::sin(angle)*x+std::cos(angle)*y;
+        require(!roi.contains(px,py),"observed bare ground blocks reconstruction into a detached broad surface");
+        for(size_t i=0;i<points.size();++i)require(points[i].z==original[i].z&&points[i].intensity==original[i].intensity,"ROI recovery never alters source height or intensity");
+    }
+}
 /**
  * @brief 執行 roi 模組的合成回歸測試，失敗時印出原因。 / Run synthetic regression checks for roi, printing the failure reason.
  * @par 輸入 / Input
@@ -252,5 +295,6 @@ int main(){try {
     std::vector<Point> extreme{{-1e7f,0,2},{1e7f,0,2}};
     require(!extractPileRoi(extreme).valid,"oversized grid rejected safely");
     checkNeighbors();
+    checkLargeFlank();
     std::cout<<"ROI holes, exterior gaps, bridge, negative coordinates, support and bounds passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

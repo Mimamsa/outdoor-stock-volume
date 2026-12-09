@@ -9,6 +9,7 @@
 #include <array>
 #include <vector>
 #include <set>
+#include <map>
 #include <cstdint>
 
 /** @brief 單一料堆 XY 格網 ROI，單位公尺；孔洞納入範圍不會產生新點。
@@ -16,6 +17,8 @@
  */
 struct RoiOptions {
     bool enabled=true,excludeObjects=true,adaptiveCore=true,separateNeighbors=true;
+    /** @brief 最終 ROI 恢復一般料堆實測側坡；牆線輔助核心關閉此選項。 / Recover measured full-size flanks in final ROI; disabled for preliminary wall evidence. */
+    bool recoverMeasuredBoundary=true;
     double cellSize=.5,minHeight=.4,keepHeight=.15;
     size_t minPointsPerCell=3;
     double bridgeDistance=1.,coreRadius=3.,margin=1.,minArea=10.;
@@ -39,15 +42,19 @@ struct RoiResult {
      * @return true 表示該格禁止納入料堆及補償。 / True forbids inclusion and completion in the cell.
      */
     bool excludesNeighbor(double x,double y) const;
-    std::vector<unsigned char> mask; // 1 footprint, 2 empty, 3 wall-contact, 4 measured-only fine fringe.
+    std::vector<unsigned char> mask; // 1 footprint, 2 empty, 3 wall-contact, 4 fine fringe, 5 measured surface band.
+    /** @brief 雜點混合格的局部斜面：中心 XY、中心 Z、斜率 XY；只接受距面 ≤0.25 m 的實測。 / Local plane bands: center XY/Z and XY slopes; accept observations within 0.25 m. */
+    std::map<size_t,std::array<double,5>> surfaceBands;
     static constexpr double fringeSpacing=.1;
     std::set<std::array<float,3>> fringePoints;
     std::set<std::array<int64_t,2>> fringeFootprint;
+    std::set<std::array<float,3>> islandPoints; ///< 封閉模型小洞中恢復的原始量測。 / Restored observations in enclosed model holes.
+    std::set<std::array<int64_t,2>> islandFootprint; ///< 恢復量測的 0.1 m 占地。 / Restored 0.1 m footprints.
     std::shared_ptr<const WallReport> contactWalls;
     std::shared_ptr<ObjectReport> objects;
     double supportX=0,supportY=0;
     size_t contactCells=0;
-    size_t lowCells=0; // Measured low-height fringe recovered around an adapted core.
+    size_t lowCells=0; // 已恢復的實測側坡與低位邊界格。 / Recovered measured flank and toe cells.
     std::vector<std::array<float,4>> boundary; // x1,y1,x2,y2 at Z=0.
     Point low{},high{};
     /** @brief 判斷 XY 是否落入 ROI，不依賴顯示點數。 / Test XY membership independent of preview sampling.
@@ -81,3 +88,15 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& opti
  * 無回傳值；輸出為上述原地資料更新或物件／繪圖狀態變更。 / No return value; output is the in-place data or object/rendering state update described above.
  */
 void refreshRoiStatistics(const std::vector<Point>& points,RoiResult& roi,double keepHeight);
+
+struct CompletionResult;
+/** @brief 恢復補償面封閉小洞中的連續微小實測料面，不改寫量測或模型。
+ * Restore coherent measured fragments inside enclosed completion holes, preserving observations and estimates.
+ * @param[in] points 完整去牆來源量測（m）。 / Full dewalled observations (m).
+ * @param[in,out] roi 已排除物件與鄰堆的 ROI，加入逐點成員及更新統計。 / ROI with object/neighbor exclusions; receives point memberships and statistics.
+ * @param[in] completion 有效補償結果，提供封閉域及周圍高度。 / Valid completion supplying the enclosed domain and surrounding heights.
+ * @param[in] walls 有限實測及推估牆；可為 nullptr。 / Finite measured/inferred walls; may be null.
+ * @param[in] keepHeight 保留量測最低高度（m）。 / Minimum retained observation height (m).
+ * @return 新恢復的原始點數；無合格小洞時為 0。 / Newly restored observation count, zero if unsupported.
+ */
+size_t recoverMeasuredSurfaceIslands(const std::vector<Point>& points,RoiResult& roi,const CompletionResult& completion,const WallReport* walls,double keepHeight);

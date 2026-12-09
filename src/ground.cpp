@@ -13,45 +13,14 @@
 #include <random>
 #include <stdexcept>
 
-/**
- * @cond IMPLEMENTATION_NOTES
- * @brief 以空間均衡的低位代表點穩健估計地面平面。 / Robustly estimate ground from spatially balanced low representatives.
- * @param[in] points 完整來源點雲（m），保留供幾何限制，不受預覽抽樣影響。 / Full source cloud (m), retained for geometric constraints and independent of preview sampling.
- * @return 地面係數與支撐誤差；無足夠支撐時 valid=false 並附 error。 / Plane and support statistics; invalid with error when unsupported.
- * @endcond
+namespace {
+/** @brief 對固定代表點執行既有 RANSAC、精修與有效性檢查。 / Fit and validate a fixed representative bank.
+ * @param[in] candidates 每個 1 m 格的一個實際量測（m）。 / One measured representative per 1 m cell (m).
+ * @param[in] preferSupport 在下方點仍不超過 20% 時，以支撐數優先。 / Prefer support subject to the unchanged 20% below-plane limit.
+ * @return 平面、同一代表點集合的支撐率與失敗診斷。 / Plane, support on this bank and failure diagnostics.
  */
-GroundPlane estimateGround(const std::vector<Point>& points) {
+GroundPlane fitGroundCandidates(const std::vector<Eigen::Vector3d>& candidates,bool preferSupport=false) {
     GroundPlane result;
-    // 空間均衡的低位候選，避免密集料面主導投票，也避免單一最低雜點決定地面。
-    // Low representatives balance spatial support; neither dense pile surfaces nor one minimum sets ground.
-    std::map<std::pair<long long,long long>,std::vector<float>> cells;
-    for(const auto& p:points) {
-        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)||std::abs(double(p.x))>1e15||std::abs(double(p.y))>1e15)continue;
-        cells[{static_cast<long long>(std::floor(p.x)),static_cast<long long>(std::floor(p.y))}].push_back(p.z);
-    }
-    std::vector<Eigen::Vector3d> candidates;
-    for(auto& entry:cells) {
-        auto& z=entry.second;if(z.size()<5)continue;
-        size_t k=z.size()/10;std::nth_element(z.begin(),z.begin()+k,z.end());
-        // 儲存實際 XY，非格中心，避免傾斜地面產生半格誤差。
-        // Actual XY is recovered below, avoiding half-cell error on tilted ground.
-        candidates.emplace_back(entry.first.first+.5,entry.first.second+.5,z[k]);
-    }
-    // 代表點需用實際座標；尋找最接近低位分位數的量測。
-    std::map<std::pair<long long,long long>,size_t> lookup;
-    for(size_t i=0;i<candidates.size();++i)lookup[{static_cast<long long>(std::floor(candidates[i].x())),static_cast<long long>(std::floor(candidates[i].y()))}]=i;
-    std::vector<double> bestDistance(candidates.size(),1e300);
-    for(const auto& p:points) {
-        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)||std::abs(double(p.x))>1e15||std::abs(double(p.y))>1e15)continue;
-        auto it=lookup.find({static_cast<long long>(std::floor(p.x)),static_cast<long long>(std::floor(p.y))});if(it==lookup.end())continue;
-        size_t i=it->second;double target=cells[it->first][cells[it->first].size()/10];double d=std::abs(p.z-target);
-        if(d<bestDistance[i]){bestDistance[i]=d;candidates[i]={p.x,p.y,p.z};}
-    }
-    if(candidates.size()>20000) {
-        std::vector<Eigen::Vector3d> sample;sample.reserve(20000);
-        for(size_t i=0;i<20000;++i)sample.push_back(candidates[i*candidates.size()/20000]);
-        candidates.swap(sample);
-    }
     result.candidates=candidates.size();
     if(candidates.size()<30){result.error="地面候選不足（至少 30 個有效 1 m 格）";return result;}
     constexpr double tolerance=.15,maxSlope=.364; // 20 degrees; approximate Z-up prerequisite.
@@ -79,7 +48,8 @@ GroundPlane estimateGround(const std::vector<Point>& points) {
         Eigen::Vector3d abc(-n.x()/n.z(),-n.y()/n.z(),n.dot(p)/n.z());
         if(std::hypot(abc.x(),abc.y())>maxSlope)continue;
         size_t inliers,below;evaluate(abc,inliers,below);
-        double score=double(inliers)-2.0*below;
+        if(preferSupport&&below>.2*candidates.size())continue;
+        double score=preferSupport?double(inliers)-1e-6*below:double(inliers)-2.0*below;
         if(score>bestScore){bestScore=score;best=abc;}
     }
     // 中心化最小平方法精修 RANSAC 內點，避免全域座標造成病態矩陣。
@@ -105,6 +75,80 @@ GroundPlane estimateGround(const std::vector<Point>& points) {
     for(const auto& p:candidates){double d=(p.z()-best.x()*p.x()-best.y()*p.y()-best.z())/scale;if(std::abs(d)<=tolerance)squared+=d*d;}
     result.a=best.x();result.b=best.y();result.c=best.z();result.rmse=std::sqrt(squared/result.inliers);result.valid=true;return result;
 }
+}
+
+/**
+ * @cond IMPLEMENTATION_NOTES
+ * @brief 先估計低位地面，僅在弱支撐受低位雜層干擾時檢查主要量測層。 / Estimate low ground, checking dominant layers only for weak low fits.
+ * @param[in] points 完整來源量測（m），不修改座標或強度。 / Complete observations (m); coordinates and intensity stay unchanged.
+ * @return 有量測支撐的平面；候選不足或證據不合格時附錯誤。 / Supported plane, or diagnostics on insufficient evidence.
+ * @endcond
+ */
+GroundPlane estimateGround(const std::vector<Point>& points) {
+    using Key=std::pair<long long,long long>;
+    std::map<Key,std::vector<float>> cells;
+    for(const auto& p:points) {
+        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)||std::abs(double(p.x))>1e15||std::abs(double(p.y))>1e15)continue;
+        cells[{static_cast<long long>(std::floor(p.x)),static_cast<long long>(std::floor(p.y))}].push_back(p.z);
+    }
+    std::vector<Eigen::Vector3d> low,modal;std::map<Key,size_t> lookup;
+    size_t replaced=0;
+    for(auto& entry:cells) {
+        auto& zs=entry.second;if(zs.size()<5)continue;
+        size_t k=zs.size()/10;std::nth_element(zs.begin(),zs.begin()+k,zs.end());double lower=zs[k],mode=lower;
+        auto sorted=zs;std::sort(sorted.begin(),sorted.end());size_t left=0,bestLeft=0,bestCount=0;
+        for(size_t right=0;right<sorted.size();++right){while(sorted[right]-sorted[left]>.3)++left;
+            if(right-left+1>bestCount){bestCount=right-left+1;bestLeft=left;}}
+        if(bestCount*2>=sorted.size())mode=sorted[bestLeft+(bestCount-1)/2];
+        replaced+=mode-lower>.3;
+        lookup[entry.first]=low.size();
+        low.emplace_back(entry.first.first+.5,entry.first.second+.5,lower);
+        modal.emplace_back(entry.first.first+.5,entry.first.second+.5,mode);
+    }
+    // 代表高度始終還原成實際量測 XY，保持舊低位候選及中心化精修的行為。
+    // Recover actual XY for both banks; preserve original low representatives exactly.
+    std::vector<double> lowDistance(low.size(),1e300),modeDistance(low.size(),1e300),lowTarget,modeTarget;
+    for(size_t i=0;i<low.size();++i){lowTarget.push_back(low[i].z());modeTarget.push_back(modal[i].z());}
+    for(const auto& p:points) {
+        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)||std::abs(double(p.x))>1e15||std::abs(double(p.y))>1e15)continue;
+        auto it=lookup.find({static_cast<long long>(std::floor(p.x)),static_cast<long long>(std::floor(p.y))});if(it==lookup.end())continue;
+        size_t i=it->second;double dl=std::abs(p.z-lowTarget[i]),dm=std::abs(p.z-modeTarget[i]);
+        if(dl<lowDistance[i]){lowDistance[i]=dl;low[i]={p.x,p.y,p.z};}
+        if(dm<modeDistance[i]){modeDistance[i]=dm;modal[i]={p.x,p.y,p.z};}
+    }
+    if(low.size()>20000){std::vector<Eigen::Vector3d> a,b;a.reserve(20000);b.reserve(20000);
+        for(size_t i=0;i<20000;++i){size_t k=i*low.size()/20000;a.push_back(low[k]);b.push_back(modal[k]);}low.swap(a);modal.swap(b);}
+    auto original=fitGroundCandidates(low);auto refined=original;
+    // 僅弱低位擬合重比同一候選集合；原扣分可能偏好少數下層，而非主要地面。
+    // Recheck weak fits on the same bank: a below-point penalty can favor a minority lower layer.
+    if(original.valid&&original.supportRatio<.2) {
+        auto supported=fitGroundCandidates(low,true);
+        if(supported.valid&&supported.supportRatio>=original.supportRatio+.05&&supported.supportRatio>=1.35*original.supportRatio) {
+            std::vector<double> shifts;size_t above=0,lower=0;
+            double scale=std::sqrt(1+supported.a*supported.a+supported.b*supported.b);
+            for(const auto& p:low)if(std::abs(p.z()-supported.a*p.x()-supported.b*p.y()-supported.c)<=.15*scale){
+                double shift=(supported.a-original.a)*p.x()+(supported.b-original.b)*p.y()+supported.c-original.c;
+                shifts.push_back(shift);above+=shift>0;lower+=shift<-.1;
+            }
+            size_t middle=shifts.size()/2;std::nth_element(shifts.begin(),shifts.begin()+middle,shifts.end());
+            if(above>=.6*shifts.size()&&lower<=.1*shifts.size()&&shifts[middle]>=.05&&shifts[middle]<=1.){supported.supportRefined=true;refined=supported;}
+        }
+    }
+    if(!original.valid||original.supportRatio>=.2||replaced<double(lookup.size())*.2)return refined;
+    auto alternative=fitGroundCandidates(modal);
+    if(!alternative.valid||alternative.supportRatio<.5||alternative.supportRatio<original.supportRatio+.25)return refined;
+    std::vector<double> offsets;size_t above=0,lower=0;
+    const double scale=std::sqrt(1+alternative.a*alternative.a+alternative.b*alternative.b);
+    for(const auto& p:modal)if(std::abs(p.z()-alternative.a*p.x()-alternative.b*p.y()-alternative.c)<=.15*scale){
+        double offset=(alternative.a-original.a)*p.x()+(alternative.b-original.b)*p.y()+alternative.c-original.c;
+        offsets.push_back(offset);above+=offset>.3;lower+=offset<-.3;
+    }
+    if(offsets.empty()||above<.75*offsets.size()||lower>.05*offsets.size())return refined;
+    size_t middle=(offsets.size()-1)/2;std::nth_element(offsets.begin(),offsets.begin()+middle,offsets.end());
+    if(offsets[middle]<.5)return refined;
+    alternative.dominantLayer=true;return alternative;
+}
+
 /**
  * @cond IMPLEMENTATION_NOTES
  * @brief 將地面剛體對齊至 Z=0，保留距離與強度。 / Rigidly align ground to Z=0 while preserving distances and intensity.

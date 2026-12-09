@@ -94,7 +94,8 @@ void excludeRigidObjects(const std::vector<Point>& points,RoiResult& roi,double 
     if(roi.objects)return;
     auto report=std::make_shared<ObjectReport>();report->attempted=true;
     const double step=report->cellSize;
-    for(double seedHeight:{.4,.8,1.2}) {
+    std::map<Key,std::vector<size_t>> lowerBody;
+    for(double seedHeight:{.4,.8,1.2,1.6,2.,2.4,2.8}) {
         std::map<Key,Cell> cells;
         for(size_t i=0;i<points.size();++i) {
             const auto& p=points[i];
@@ -119,9 +120,26 @@ void excludeRigidObjects(const std::vector<Point>& points,RoiResult& roi,double 
         }
         report->components+=components.size();
         if(bestSupport<100)continue;
+        // 首層已檢查座標及格數；低位支點只建一次索引，避免每個高層群重掃整份點雲。
+        // Coordinates and cell limits were checked in the first slice; index lower returns once.
+        if(seedHeight==1.6)for(size_t i=0;i<points.size();++i){const auto& p=points[i];
+            if(p.z>=.4&&p.z<2.8)lowerBody[{static_cast<long long>(std::floor(p.x/step)),static_cast<long long>(std::floor(p.y/step))}].push_back(i);
+        }
         for(size_t id=0;id<components.size();++id) {
-            const auto& group=components[id];
-            if(id==dominant||group.points.size()<150||group.support<50||group.cells.size()*step*step<1)continue;
+            const auto& original=components[id];
+            if(id==dominant||original.points.size()<150||original.support<50||original.cells.size()*step*step<1)continue;
+            auto group=original;
+            // 高層只用於斷開低位連接；幾何驗證仍須包含同足跡內的低位車體。
+            // Higher slices separate low bridges; verify the lower body in the same footprint as well.
+            if(seedHeight>1.2) {
+                std::vector<size_t> lower;
+                for(const auto& cell:group.cells){auto it=lowerBody.find(cell);if(it==lowerBody.end())continue;
+                    for(size_t i:it->second)if(points[i].z<seedHeight)lower.push_back(i);
+                }
+                // 保持原來源順序，避免索引分組改變浮點累加及幾何擬合。
+                // Preserve source order so indexing does not change floating-point fits.
+                std::sort(lower.begin(),lower.end());group.points.insert(group.points.end(),lower.begin(),lower.end());
+            }
             size_t alreadyExcluded=0;
             for(size_t i:group.points)alreadyExcluded+=report->blocksXY(points[i].x,points[i].y);
             if(alreadyExcluded*2>=group.points.size())continue;
@@ -137,7 +155,8 @@ void excludeRigidObjects(const std::vector<Point>& points,RoiResult& roi,double 
             candidate.length=std::max(hi.x()-lo.x(),hi.y()-lo.y());candidate.width=std::min(hi.x()-lo.x(),hi.y()-lo.y());
             double span=candidate.high.z-candidate.low.z;
             size_t quantile=(heights.size()-1)*95/100;std::nth_element(heights.begin(),heights.begin()+quantile,heights.end());
-            if(candidate.length<2||candidate.length>16||candidate.width<.8||candidate.width>8||candidate.length>candidate.width*5||span<1.2||span>6.5||candidate.low.z>2.5||heights[quantile]>7.5)continue;
+            bool tall=span>6.5||heights[quantile]>7.5;
+            if(candidate.length<2||candidate.length>16||candidate.width<.8||candidate.width>8||candidate.length>candidate.width*5||span<1.2||span>16||candidate.low.z>2.5)continue;
             // Multiple local scales reduce sensitivity to one arbitrary patch origin.
             std::vector<unsigned char> vertical(group.points.size()),roof(group.points.size()),planar(group.points.size());
             size_t roofPatches=0,verticalPatches=0;
@@ -152,7 +171,8 @@ void excludeRigidObjects(const std::vector<Point>& points,RoiResult& roi,double 
                     for(size_t j:indices){const auto& p=points[group.points[j]];auto d=(Eigen::Vector3d(p.x,p.y,p.z)-center).eval();cov+=d*d.transpose();}
                     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> fit(cov/double(indices.size()));
                     if(fit.info()!=Eigen::Success||fit.eigenvalues()[0]>.0049||fit.eigenvalues()[1]<.005)continue;
-                    double nz=std::abs(fit.eigenvectors()(2,0));bool side=nz<.25,top=nz>.95&&center.z()>candidate.low.z+.8&&center.z()>1.2;
+                    double nz=std::abs(fit.eigenvectors()(2,0));bool side=nz<.25,top=nz>.95&&center.z()>candidate.low.z+.8&&center.z()>1.2&&
+                        (!tall||(center.z()<=candidate.low.z+6.5&&center.z()<=7.5));
                     verticalPatches+=side;roofPatches+=top;
                     for(size_t j:indices){planar[j]=1;vertical[j]|=side;roof[j]|=top;}
                 }
@@ -160,6 +180,25 @@ void excludeRigidObjects(const std::vector<Point>& points,RoiResult& roi,double 
             size_t sides=std::accumulate(vertical.begin(),vertical.end(),size_t(0)),tops=std::accumulate(roof.begin(),roof.end(),size_t(0));
             candidate.verticalFraction=double(sides)/group.points.size();candidate.roofFraction=double(tops)/group.points.size();
             if(verticalPatches<2||roofPatches<2||sides<50||tops<30||candidate.verticalFraction<.08||candidate.roofFraction<.003||std::accumulate(planar.begin(),planar.end(),size_t(0))<group.points.size()*.2)continue;
+            if(tall) {
+                // 先獨立驗證低位車體，不能僅靠高桿／高牆本身的垂直面通過。
+                // Verify the lower body independently; a tall pole or wall alone is insufficient.
+                std::vector<double> roofHeights;
+                for(size_t j=0;j<group.points.size();++j)if(roof[j])roofHeights.push_back(points[group.points[j]].z);
+                size_t middle=roofHeights.size()/2;std::nth_element(roofHeights.begin(),roofHeights.begin()+middle,roofHeights.end());
+                double bodyTop=roofHeights[middle]+.75;size_t body=0,bodySides=0,bodyPlanar=0;std::vector<XY> upper;
+                for(size_t j=0;j<group.points.size();++j){const auto& p=points[group.points[j]];
+                    if(p.z<=bodyTop){++body;bodySides+=vertical[j];bodyPlanar+=planar[j];}else upper.emplace_back(p.x,p.y);
+                }
+                if(body<150||bodySides<50||bodySides<.08*body||bodyPlanar<.2*body||upper.size()<20)continue;
+                XY upperMean=XY::Zero();for(const auto& q:upper)upperMean+=q;upperMean/=double(upper.size());
+                Eigen::Matrix2d upperCov=Eigen::Matrix2d::Zero();for(const auto& q:upper){auto d=(q-upperMean).eval();upperCov+=d*d.transpose();}
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> upperFit(upperCov);if(upperFit.info()!=Eigen::Success)continue;
+                XY upperLo=XY::Constant(1e300),upperHi=-upperLo;
+                for(const auto& q:upper){auto uv=(upperFit.eigenvectors().transpose()*(q-upperMean)).eval();upperLo=upperLo.cwiseMin(uv);upperHi=upperHi.cwiseMax(uv);}
+                if(std::min(upperHi.x()-upperLo.x(),upperHi.y()-upperLo.y())>std::max(1.5,candidate.width*.6))continue;
+                candidate.raisedArm=true;
+            }
             report->candidates.push_back(candidate);
             std::vector<XY> corners;
             for(const auto& key:group.cells)for(int dx:{0,1})for(int dy:{0,1})corners.emplace_back((key.first+dx)*step,(key.second+dy)*step);

@@ -68,12 +68,35 @@ int main(){try {
         for(size_t i=0;i<points.size();++i)require(points[i].x==original[i].x&&points[i].y==original[i].y&&points[i].z==original[i].z&&points[i].intensity==original[i].intensity,"source coordinates and intensity unchanged");
         size_t after=roi.pointCount;excludeRigidObjects(points,roi);require(roi.pointCount==after,"repeat exclusion is idempotent");
     }
-    auto attached=scene(0,0,0,true);auto attachedRoi=roiFor(attached);excludeRigidObjects(attached,attachedRoi);
+    auto attached=scene(0,0,0,true);for(auto& p:attached)if(p.intensity==6)p.z=3.2;
+    for(int x=70;x<90;++x)for(int y=-2;y<=2;++y)attached.push_back({x*.1f,y*.1f,3.2f,6});
+    auto attachedRoi=roiFor(attached);excludeRigidObjects(attached,attachedRoi);
     require(attachedRoi.objects&&attachedRoi.objects->candidates.empty(),"retain attached ambiguous structures rather than cut into dominant pile");
     auto lowBridge=scene(0,0,0,true);for(auto& p:lowBridge)if(p.intensity==6)p.z=.5;
     auto lowRoi=roiFor(lowBridge);excludeRigidObjects(lowBridge,lowRoi);
     require(lowRoi.objects&&lowRoi.objects->candidates.size()==1,"height layers detach a vehicle joined only by low ground-level measurements");
     for(const auto& p:lowBridge)if(p.intensity==2)require(!lowRoi.contains(p),"layered detection excludes vehicle after low bridge separation");
+    for(double bridgeHeight:{1.5,2.3,2.6}) {
+        auto connected=scene(0,0,0,true);
+        // Taller body retains a roof above the highest bridge; protect the sloping pile below it.
+        for(auto& p:connected){if(p.intensity==2)p.z*=1.5;if(p.intensity==6)p.z=float(bridgeHeight);}
+        auto connectedRoi=roiFor(connected);excludeRigidObjects(connected,connectedRoi);
+        require(connectedRoi.objects&&connectedRoi.objects->candidates.size()==1,"higher slices detach a verified lower body from elevated bridge measurements");
+        for(const auto& p:connected){if(p.intensity==2)require(!connectedRoi.contains(p),"exclude the complete body below the separating slice");if(p.intensity==1||p.intensity==3)require(connectedRoi.contains(p),"higher slicing preserves material surfaces and small piles");}
+    }
+    auto tall=scene();
+    for(int z=31;z<=120;++z)for(int x=0;x<3;++x)for(int y=0;y<5;++y)tall.push_back({14.2f+x*.1f,-.2f+y*.1f,z*.1f,8});
+    auto tallRoi=roiFor(tall);excludeRigidObjects(tall,tallRoi);
+    require(tallRoi.objects&&tallRoi.objects->candidates.size()==1&&tallRoi.objects->candidates.front().raisedArm,"verify body and narrow raised boom independently instead of rejecting total height");
+    for(const auto& p:tall)if(p.intensity==2||p.intensity==8)require(!tallRoi.contains(p),"remove both the machine body and its high boom");
+    auto turned=tall;
+    for(auto& p:turned){double x=p.x,y=p.y;p.x=float(23.17+std::cos(.41)*x-std::sin(.41)*y);p.y=float(-13.29+std::sin(.41)*x+std::cos(.41)*y);}
+    auto turnedRoi=roiFor(turned);excludeRigidObjects(turned,turnedRoi);
+    require(turnedRoi.objects&&turnedRoi.objects->candidates.size()==1&&turnedRoi.objects->candidates.front().raisedArm,"raised-boom verification works after rotation and translation");
+    auto broad=scene();
+    for(int z=40;z<=120;++z)for(int x=0;x<=22;++x)for(int y=0;y<=56;++y)if(x==0||x==22||y==0||y==56)broad.push_back({13.4f+x*.1f,-2.8f+y*.1f,z*.1f,8});
+    auto broadRoi=roiFor(broad);excludeRigidObjects(broad,broadRoi);
+    require(broadRoi.objects&&broadRoi.objects->candidates.empty(),"a tall broad structure cannot pass by globally relaxing vehicle height");
     auto invalid=scene();auto invalidRoi=roiFor(invalid);size_t before=invalidRoi.pointCount;invalid.push_back({NAN,0,0});excludeRigidObjects(invalid,invalidRoi);
     require(invalidRoi.valid&&invalidRoi.pointCount==before&&invalidRoi.objects&&!invalidRoi.objects->error.isEmpty(),"invalid object input preserves existing ROI");
     std::cout<<"Rigid object geometry, pose changes, pile protection, ambiguity and exclusions passed\n";return 0;

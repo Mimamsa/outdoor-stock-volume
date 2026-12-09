@@ -36,6 +36,7 @@ struct WallReport {
     size_t seedPatches=0,wallCount=0,removedCount=0,contactFragments=0;
     std::vector<WallStrip> strips;
     std::vector<WallRun> runs;
+    size_t residualRemovedCount=0,capFragments=0; ///< 補接後殘牆移除點及薄牆頂片數。 / Post-link residual removals and thin cap patches.
     size_t inferredCount=0;
     double inferredLength=0;
     std::map<std::pair<long long,long long>,std::vector<size_t>> spatialIndex;
@@ -101,3 +102,12 @@ void connectWallEndpoints(WallReport& report,const WallOptions& options={},const
  * 無回傳值；輸出為上述原地資料更新或物件／繪圖狀態變更。 / No return value; output is the in-place data or object/rendering state update described above.
  */
 void refineInferredWallContacts(std::vector<Point>& points,WallReport& report);
+
+/** @brief 補接後以既有實牆幾何清理稀疏殘片與薄牆頂，不擴大整面刪除帶。
+ * Refine sparse measured wall fragments and thin caps after linking, without widening the whole deletion band.
+ * @param[in,out] points 歸零來源，原地刪除殘牆；保留點不動。 / Ground-aligned source; removes wall residuals, survivors unchanged.
+ * @param[in,out] report 更新殘片與刪除統計，保留原牆端點及推估連接。 / Updates fragments/removal statistics while preserving runs and inferred links.
+ * @par 輸出與副作用 / Output and effects
+ * 無回傳值；量測與強度不做平滑或縮放。 / No return value; observations and intensity are not smoothed or scaled.
+ */
+void refineWallResiduals(std::vector<Point>& points,WallReport& report);

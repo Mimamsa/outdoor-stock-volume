@@ -84,6 +84,17 @@ int main(){try {
     require(centerHeight>9&&centerHeight<11&&back>100,"recover synthetic summit and unseen backside");
     require(result.modelHeightRange.size()==result.model.size(),"alternative model range tracks model points");
     require(result.appliedTension==0,"accurately supported conical mound retains its summit prior");
+    auto pointedOptions=coarseOnly;pointedOptions.topMode=CompletionTopMode::Pointed;
+    auto flatOptions=coarseOnly;flatOptions.topMode=CompletionTopMode::Flat;
+    auto pointed=completePile(input,roi,nullptr,pointedOptions),capped=completePile(input,roi,nullptr,flatOptions);
+    require(pointed.valid&&capped.valid&&pointed.flatTopHeight==0&&capped.flatTopHeight>0,"explicit modes select uncapped or capped hypotheses instead of silently auto-selecting");
+    double pointedTop=0,cappedTop=0;
+    for(const auto* group:{&pointed.local,&pointed.model})for(const auto& p:*group)if(std::hypot(p.x,p.y)<1)pointedTop=std::max(pointedTop,double(p.z));
+    for(const auto* group:{&capped.local,&capped.model})for(const auto& p:*group){require(p.z<=capped.flatTopHeight+1e-5,"flat mode caps every coarse estimate");if(std::hypot(p.x,p.y)<1)cappedTop=std::max(cappedTop,double(p.z));}
+    require(pointedTop>9&&pointedTop>cappedTop+1,"uncapped mode preserves a missing conical summit while flat mode limits its height");
+    auto invalidMode=coarseOnly;invalidMode.topMode=static_cast<CompletionTopMode>(99);
+    require(!completePile(input,roi,nullptr,invalidMode).valid,"invalid top modes cannot silently select a model");
+
     // Isolate tension/section regressions from the optional material-prior selection.
     coarseOnly.repose=false;
     auto faceted=input;
@@ -217,6 +228,24 @@ int main(){try {
     for(const auto* group:{&obstacleCompletion.local,&obstacleCompletion.model})for(const auto& p:*group)require(!obstacleRoi.objects->blocksXY(p.x,p.y),"orange and cyan completion cannot refill excluded vehicle footprint");
     CompletionOptions tiny;tiny.maxCells=100;require(!completePile(input,roi,nullptr,tiny).valid,"grid resource limit enforced");
     require(!completePile({},roi).valid,"unsupported empty scene rejected");
+    // 保留高位環帶、遮住平頂中心；不可用圓錐外推製造更高頂點。 / Withhold a plateau center, retaining its upper rim.
+    auto plateau=scene(false);auto plateauRoi=roiFor(false);
+    for(auto& p:plateau)p.z=float(std::min(6.,double(p.z)));
+    std::vector<Point> plateauVisible;for(const auto& p:plateau)if(std::hypot(p.x,p.y)>=3.)plateauVisible.push_back(p);plateau.swap(plateauVisible);
+    auto plateauOriginal=plateau;auto plateauFill=completePile(plateau,plateauRoi);
+    require(plateauFill.valid&&plateauFill.flatTopHeight>5.9&&plateauFill.flatTopHeight<6.1,"upper measured rim selects a supported flat-top hypothesis");
+    size_t plateauCenter=0;
+    for(const auto* group:{&plateauFill.local,&plateauFill.model})for(const auto& p:*group){
+        require(p.z<=6.001,"coarse and fine synthetic surfaces respect the measured flat top");
+        if(std::hypot(p.x,p.y)<1){++plateauCenter;require(p.z>5.8,"missing central plateau stays level");}
+    }
+    require(plateauCenter>20&&plateau.size()==plateauOriginal.size(),"reconstruct central plateau without changing input");
+    CompletionOptions explicitFlat;explicitFlat.topMode=CompletionTopMode::Flat;
+    auto forcedPlateau=completePile(plateau,plateauRoi,nullptr,explicitFlat);
+    require(forcedPlateau.valid&&forcedPlateau.flatTopHeight>5.9&&forcedPlateau.flatTopHeight<6.1,"explicit flat mode accepts a genuinely flat upper rim");
+    for(const auto* group:{&forcedPlateau.local,&forcedPlateau.model})for(const auto& p:*group)require(p.z<=6.001,"explicit flat mode also caps fine-stage estimates");
+
+    for(size_t i=0;i<plateau.size();++i)require(plateau[i].x==plateauOriginal[i].x&&plateau[i].y==plateauOriginal[i].y&&plateau[i].z==plateauOriginal[i].z&&plateau[i].intensity==plateauOriginal[i].intensity,"flat-top reconstruction preserves measured XYZ and intensity");
     auto flat=input;for(auto& p:flat)p.z=2;require(!completePile(flat,roi).valid,"flat ambiguous scene not forced into mound");
     std::cout<<"Completion: summit="<<centerHeight<<" m; holdout "<<validation.reconstructed<<"/"<<validation.targets<<" cells; RMSE="<<validation.rmse<<" m\n";
     return 0;

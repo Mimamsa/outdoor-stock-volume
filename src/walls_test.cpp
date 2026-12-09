@@ -74,8 +74,38 @@ int main(){try {
     std::vector<Point> low;
     for(int y=0;y<200;++y)for(int z=2;z<14;++z)low.push_back({.05f,y*.1f,z*.1f});
     require(detectAndRemoveWalls(low).removedCount==0,"low vertical face below minimum height preserved");
+    // 稀疏實牆需跨尺度整合，旁邊坡面仍保留。 / Integrate sparse walls without deleting adjacent slopes.
+    std::vector<Point> sparseWall;
+    for(int y=0;y<80;++y)for(int z=0;z<7;++z)sparseWall.push_back({.03f,float(y*.3+.07),float(2.3+z*.3),6});
+    auto sparseWallReport=detectAndRemoveWalls(sparseWall);
+    require(sparseWallReport.wallCount>0&&sparseWallReport.removedCount>400,"coarse patches recover a long sparse observed wall");
+    std::vector<Point> terminalWall;
+    for(int y=0;y<200;++y)if(y<120||y>=160)for(int z=2;z<50;++z)terminalWall.push_back({.05f,y*.1f,z*.1f,6});
+    auto terminalReport=detectAndRemoveWalls(terminalWall);
+    require(terminalReport.isWallPoint({.05f,18.f,3.f})&&!terminalReport.isWallPoint({.05f,14.f,3.f}),"short coplanar terminal is observed wall while the unmeasured gap is not deleted");
     std::vector<Point> sparse{{0,0,0},{0,0,5}};
     require(detectAndRemoveWalls(sparse).removedCount==0,"sparse pair not a wall");
+    // 少點數殘牆及薄牆頂；靠牆斜坡與橫向延續的高位平面不可一起切掉。
+    // Sparse wall fragments/caps must be removed without cutting slopes or broad high surfaces.
+    std::vector<Point> residuals;
+    for(int y=0;y<3;++y)for(int z=0;z<3;++z)residuals.push_back({.24f,float(2.13+y*.15),float(3.13+z*.2),41});
+    for(int x=0;x<2;++x)for(int y=0;y<6;++y)residuals.push_back({float(.18+x*.08),float(5.13+y*.1),5.2f,42});
+    for(int x=0;x<10;++x)for(int y=0;y<10;++y){double px=.2+x*.1,py=8.1+y*.1;residuals.push_back({float(px),float(py),float(3-.5*px),43});}
+    for(int x=0;x<10;++x)for(int y=0;y<10;++y)residuals.push_back({float(.2+x*.1),float(12.1+y*.1),5.f,44});
+    residuals.push_back({3,5,5.2f,45});residuals.push_back({.24f,50,3.2f,46});
+    for(int y=0;y<3;++y)for(int z=0;z<3;++z)residuals.push_back({.85f,float(17.13+y*.15),float(4.8+z*.2),47});
+    auto residualOriginal=residuals;auto refined=report;auto runsBefore=refined.runs;
+    refineWallResiduals(residuals,refined);
+    size_t tags[8]{};for(const auto& p:residuals)++tags[int(p.intensity)-40];
+    require(tags[1]==0&&tags[2]==0&&tags[7]==0,"remove sparse vertical residuals and a measured thin wall cap");
+    require(tags[3]==100&&tags[4]==100&&tags[5]==1&&tags[6]==1,"preserve adjacent material, a broad high surface and distant observations");
+    require(refined.residualRemovedCount==30&&refined.capFragments>0,"report residual removals separately");
+    require(refined.runs.size()==runsBefore.size(),"post-link refinement cannot add or remove endpoint runs");
+    for(size_t i=0;i<runsBefore.size();++i)require(refined.runs[i].line==runsBefore[i].line,"preserve endpoint coordinates");
+    for(const auto& p:residuals){bool exact=false;for(const auto& q:residualOriginal)exact|=p.x==q.x&&p.y==q.y&&p.z==q.z&&p.intensity==q.intensity;require(exact,"survivors preserve XYZ and intensity");}
+    WallReport inferredOnly;inferredOnly.strips.push_back({{1,0,0,-.05},-20,0,0,6,true});
+    auto inferredPoints=residualOriginal;refineWallResiduals(inferredPoints,inferredOnly);
+    require(inferredPoints.size()==residualOriginal.size(),"an inferred wall alone cannot delete residual observations");
     std::vector<Point> roiScene;
     for(int x=-12;x<=12;++x)for(int y=0;y<24;++y)for(int j=0;j<4;++j)roiScene.push_back({float(x*.5+.1+j*.03),float(y*.5+.1),2,8});
     RoiOptions roiOptions;roiOptions.coreRadius=0;roiOptions.bridgeDistance=1;roiOptions.margin=1;roiOptions.minArea=1;
@@ -100,7 +130,7 @@ int main(){try {
     RoiOptions shoulderOptions;shoulderOptions.coreRadius=2;shoulderOptions.bridgeDistance=0;shoulderOptions.margin=0;shoulderOptions.minArea=1;
     auto shoulderRoi=extractPileRoi(shoulder,shoulderOptions,&report);
     auto clippedShoulder=extractPileRoi(shoulder,shoulderOptions);
-    require(shoulderRoi.valid&&clippedShoulder.valid&&!clippedShoulder.contains(.3,6.1),"synthetic shoulder reproduces opening-induced retreat");
+    require(shoulderRoi.valid&&clippedShoulder.valid&&clippedShoulder.contains(.3,6.1),"coherent shoulder is recovered even without a wall hint");
     require(shoulderRoi.contains(Point{.3f,6.1f,2})&&shoulderRoi.contains(Point{1.3f,6.1f,2}),"recover tapered measured shoulder beyond the wall-intersecting cell");
     for(int j=0;j<4;++j)shoulder.push_back({float(.3+j*.03),.1f,2,9});
     auto detachedShoulder=extractPileRoi(shoulder,shoulderOptions,&report);

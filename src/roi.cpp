@@ -62,6 +62,14 @@ Mask morph(const Mask& input,size_t w,size_t h,int r,bool dilate) {
     for(size_t x=0;x<w;++x)line(horizontal,out,x,w,h);
     return out;
 }
+/** @brief 查詢實測是否落在局部斜面高度帶。 / Test an observation against a local measured-surface band.
+ * @param[in] band 中心 XY/Z 與兩軸斜率。 / Center XY/Z and XY slopes.
+ * @param[in] point 實測點（m）。 / Measured point (m).
+ * @return 距斜面垂直高度不超過 0.25 m 時為 true。 / True within 0.25 m vertical residual.
+ */
+bool inSurfaceBand(const std::array<double,5>& band,const Point& point) {
+    return std::abs(point.z-band[2]-band[3]*(point.x-band[0])-band[4]*(point.y-band[1]))<=.25;
+}
 /** @brief 以較高核心競爭及實測低谷排除相鄰料堆，不改動量測。 / Exclude adjacent piles using elevated-core competition and observed valleys.
  * @param[in] points 地面歸零的完整量測（m）。 / Complete ground-normalized observations (m).
  * @param[in] o ROI 設定，距離單位公尺。 / ROI settings, distances in meters.
@@ -168,6 +176,7 @@ bool RoiResult::contains(double x,double y) const {
     if(excludesNeighbor(x,y)||(objects&&objects->blocksXY(x,y)))return false;
     const double ix=std::floor((x-x0)/cellSize),iy=std::floor((y-y0)/cellSize);
     if(ix<0||iy<0||ix>=double(width)||iy>=double(height))return false;
+    if(islandFootprint.count({int64_t(std::floor(x/fringeSpacing)),int64_t(std::floor(y/fringeSpacing))}))return true;
     auto value=mask[size_t(iy)*width+size_t(ix)];
     if(value==4)return fringeFootprint.count({int64_t(std::floor(x/fringeSpacing)),int64_t(std::floor(y/fringeSpacing))})!=0;
     if(value==3&&contactWalls)return !contactWalls->blocksXY(x,y,0)&&!contactWalls->crossesXY(supportX,supportY,x,y);
@@ -176,9 +185,11 @@ bool RoiResult::contains(double x,double y) const {
 bool RoiResult::contains(const Point& point) const {
     if(!valid||!std::isfinite(point.x)||!std::isfinite(point.y)||!std::isfinite(point.z))return false;
     if(excludesNeighbor(point.x,point.y)||(objects&&objects->blocksXY(point.x,point.y)))return false;
+    if(islandPoints.count({point.x,point.y,point.z}))return true;
     double x=std::floor((point.x-x0)/cellSize),y=std::floor((point.y-y0)/cellSize);
     if(x<0||y<0||x>=double(width)||y>=double(height))return false;
-    auto value=mask[size_t(y)*width+size_t(x)];
+    size_t slot=size_t(y)*width+size_t(x);auto value=mask[slot];
+    if(value==5){auto it=surfaceBands.find(slot);return it!=surfaceBands.end()&&inSurfaceBand(it->second,point);}
     if(value==4)return fringePoints.count({point.x,point.y,point.z})!=0;
     if(value==3&&contactWalls)return !contactWalls->isWallPoint(point)&&!contactWalls->blocksSurface(supportX,supportY,point);
     return value!=0;
@@ -349,10 +360,11 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
             if(result.contactCells)result.contactWalls=std::make_shared<WallReport>(*walls);
         }
     }
-    // A small lobe may lose its core to opening even when its top exceeds
-    // minHeight. Recover measured, predominantly elevated continuous patches;
-    // keep the broad-core test and its minimum area unchanged.
-    if(result.coreAdapted&&o.keepHeight>0) {
+    // 開運算只用於辨識主核心；一般料堆的窄側坡也可能被侵蝕，不能僅對小料堆恢復。
+    // Opening identifies the core, but also erodes narrow flanks of full-size piles.
+    // Recover coherent measured flanks, followed by bounded toe growth;
+    // retain core support, wall barriers and subsequent neighbor competition.
+    if((result.coreAdapted||o.recoverMeasuredBoundary)&&o.keepHeight>0) {
         Mask continuous(n);
         std::map<size_t,std::vector<const Point*>> sloping;
         for(size_t i=0;i<n;++i)continuous[i]=top[i]-bottom[i]<=o.minHeight;
@@ -371,10 +383,34 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(cov/double(entry.second.size()));
             if(eig.eigenvalues().minCoeff()<.0025)continue;
             Eigen::Vector2d slope=cov.ldlt().solve(rhs);
-            if(!slope.allFinite()||slope.norm()>2.)continue;
+            if(!slope.allFinite())continue;
             double squared=0,maximum=0;
             for(const auto* p:entry.second){Eigen::Vector3d d=Eigen::Vector3d(p->x,p->y,p->z)-mean;double residual=d.z()-slope.dot(d.head<2>());squared+=residual*residual;maximum=std::max(maximum,std::abs(residual));}
-            if(std::sqrt(squared/entry.second.size())<=.06&&maximum<=.12)continuous[entry.first]=1;
+            if(slope.norm()<=2.&&std::sqrt(squared/entry.second.size())<=(result.coreAdapted?.06:.1)&&maximum<=(result.coreAdapted?.12:.25)){continuous[entry.first]=1;continue;}
+            if(result.coreAdapted)continue;
+            // 少數高處雜點不應刪掉整格料面；穩健擬合後逐點限制高度，避免把雜點收回。
+            // Fit through minority contamination, then retain only observations close to the supported surface.
+            std::vector<double> heights;for(const auto* p:entry.second)heights.push_back(p->z);
+            size_t median=(heights.size()-1)/2;std::nth_element(heights.begin(),heights.begin()+median,heights.end());
+            Eigen::Vector3d plane(0,0,heights[median]);bool valid=true;
+            for(int iteration=0;iteration<8;++iteration){Eigen::Matrix3d matrix=Eigen::Matrix3d::Zero();Eigen::Vector3d rhs=Eigen::Vector3d::Zero();
+                for(const auto* p:entry.second){Eigen::Vector3d row(p->x-mean.x(),p->y-mean.y(),1);double residual=row.dot(plane)-p->z;
+                    double weight=std::min(1.,.08/std::max(1e-9,std::abs(residual)));matrix+=weight*row*row.transpose();rhs+=weight*row*p->z;}
+                Eigen::LDLT<Eigen::Matrix3d> solver(matrix);if(solver.info()!=Eigen::Success||solver.vectorD().minCoeff()<1e-6){valid=false;break;}
+                plane=solver.solve(rhs);if(!plane.allFinite()){valid=false;break;}
+            }
+            if(!valid||plane.head<2>().norm()>2.)continue;
+            size_t inliers=0;double residualSquared=0;Eigen::Vector2d center=Eigen::Vector2d::Zero();
+            for(const auto* p:entry.second){double residual=p->z-plane.z()-plane.x()*(p->x-mean.x())-plane.y()*(p->y-mean.y());
+                if(std::abs(residual)<=.2){++inliers;residualSquared+=residual*residual;center+=Eigen::Vector2d(p->x-mean.x(),p->y-mean.y());}}
+            if(inliers<12||inliers<.65*entry.second.size()||std::sqrt(residualSquared/inliers)>.12)continue;
+            center/=double(inliers);Eigen::Matrix2d inlierCov=Eigen::Matrix2d::Zero();
+            for(const auto* p:entry.second){double residual=p->z-plane.z()-plane.x()*(p->x-mean.x())-plane.y()*(p->y-mean.y());
+                if(std::abs(residual)<=.2){Eigen::Vector2d d(p->x-mean.x()-center.x(),p->y-mean.y()-center.y());inlierCov+=d*d.transpose();}}
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> inlierEig(inlierCov/double(inliers));
+            if(inlierEig.eigenvalues().minCoeff()<.0025)continue;
+            continuous[entry.first]=1;
+            result.surfaceBands[entry.first]={mean.x(),mean.y(),plane.z(),plane.x(),plane.y()};
         }
         Mask candidate(n);
         for(size_t i=0;i<n;++i)candidate[i]=!selected[i]&&!blocked[i]&&
@@ -382,6 +418,7 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
             continuous[i];
         // Require a compact measured patch (default 0.75 m², at least three cells). A few isolated
         // high returns above a mostly bare-ground cell cannot authorize growth.
+        const Mask frozenSelected=selected;
         seen.assign(n,0);
         const size_t minPatch=std::max<size_t>(3,size_t(std::min(double(n)+1,std::ceil(o.minRecoveryArea/(o.cellSize*o.cellSize)))));
         for(size_t start=0;start<n;++start)if(candidate[start]&&!seen[start]) {
@@ -391,7 +428,36 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
                 const long long adjacent[]{i%w?static_cast<long long>(i)-1:-1,i%w+1<w?static_cast<long long>(i)+1:-1,i>=w?static_cast<long long>(i-w):-1,i+w<n?static_cast<long long>(i+w):-1};
                 for(auto j:adjacent)if(j>=0&&candidate[size_t(j)]&&!seen[size_t(j)]){seen[size_t(j)]=1;queue.push_back(size_t(j));}
             }
-            if(queue.size()<minPatch)for(auto i:queue)candidate[i]=0;
+            if(queue.size()<minPatch){for(auto i:queue)candidate[i]=0;continue;}
+        }
+        if(!result.coreAdapted) {
+            // 以較小寬度核檢查已量到的側坡，恢復同主核心連通的寬側坡。
+            // Reconstruct measured flanks through a smaller width filter; never synthesize missing cells.
+            // Ground-dominated cells and incoherent/multilevel patches remain outside this domain.
+            Mask broad(n);
+            for(size_t i=0;i<n;++i)broad[i]=!blocked[i]&&above[i]>=o.minPointsPerCell&&(frozenSelected[i]||candidate[i]);
+            broad=morph(morph(broad,w,h,bridge,true),w,h,bridge,false);
+            int flankRadius=int(std::ceil(.5/o.cellSize));
+            broad=morph(morph(broad,w,h,flankRadius,false),w,h,flankRadius,true);
+            // 少數孤立低點不構成穿過料堆的地面帶；要求鄰域有多數實測空地格。
+            // A ground barrier needs spatially coherent observations, not isolated low returns.
+            Mask ground(n);
+            for(size_t i=0;i<n;++i)ground[i]=measured[i]>=o.minPointsPerCell&&double(lowSupport[i])<.5*measured[i];
+            for(size_t i=0;i<n;++i){int support=0;
+                for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){long long x=static_cast<long long>(i%w)+dx,y=static_cast<long long>(i/w)+dy;
+                    if(x>=0&&y>=0&&x<static_cast<long long>(w)&&y<static_cast<long long>(h))support+=ground[size_t(y)*w+size_t(x)];}
+                if(blocked[i]||(ground[i]&&support>=5))broad[i]=0;
+            }
+            seen.assign(n,0);queue.clear();
+            for(size_t i=0;i<n;++i)if(broad[i]&&frozenSelected[i]&&above[i]>=o.minPointsPerCell){seen[i]=1;queue.push_back(i);}
+            std::vector<size_t> recovered;
+            for(size_t k=0;k<queue.size();++k){size_t i=queue[k];
+                if(candidate[i]&&above[i]>=o.minPointsPerCell)recovered.push_back(i);
+                const long long adjacent[]{i%w?static_cast<long long>(i)-1:-1,i%w+1<w?static_cast<long long>(i)+1:-1,i>=w?static_cast<long long>(i-w):-1,i+w<n?static_cast<long long>(i+w):-1};
+                for(auto j:adjacent)if(j>=0&&broad[size_t(j)]&&!seen[size_t(j)]){seen[size_t(j)]=1;queue.push_back(size_t(j));}
+            }
+            if(recovered.size()*o.cellSize*o.cellSize>=o.minArea)
+                for(size_t i:recovered){selected[i]=1;++result.lowCells;}
         }
         std::vector<int> depth(n,-1);queue.clear();
         for(size_t i=0;i<n;++i)if(selected[i]){depth[i]=0;queue.push_back(i);}
@@ -413,6 +479,7 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
                 continuous[size_t(j)])fringe.push_back(size_t(j));
         }
         for(auto i:fringe)if(!selected[i]){selected[i]=1;++result.lowCells;}
+        for(const auto& band:result.surfaceBands)if(selected[band.first]==1)selected[band.first]=5;
         // Final boundary refinement works on individual measurements, not the
         // fraction of a coarse cell occupied by material. Freeze all supporters
         // so accepted fringe points never become seeds for outward flooding.
@@ -431,7 +498,8 @@ RoiResult extractPileRoi(const std::vector<Point>& points,const RoiOptions& o,co
         auto bin=[](const Point& p){return Bin{int64_t(std::floor(p.x/radius)),int64_t(std::floor(p.y/radius))};};
         for(const auto& p:points)if(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&p.z>=o.keepHeight) {
             size_t i=index(p);
-            if(selected[i]&&(selected[i]!=3||!walls||(!walls->isWallPoint(p)&&!walls->blocksSurface(result.supportX,result.supportY,p))))bins[bin(p)].push_back(&p);
+            if(selected[i]&&(selected[i]!=5||inSurfaceBand(result.surfaceBands.at(i),p))&&
+                (selected[i]!=3||!walls||(!walls->isWallPoint(p)&&!walls->blocksSurface(result.supportX,result.supportY,p))))bins[bin(p)].push_back(&p);
         }
         for(const auto& p:points)if(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&p.z>=o.keepHeight) {
             size_t i=index(p);if(selected[i]||blocked[i])continue;
@@ -498,6 +566,7 @@ void refreshRoiStatistics(const std::vector<Point>& points,RoiResult& result,dou
     auto inside=[&](double x,double y){
         double ix=std::floor((x-result.x0)/step),iy=std::floor((y-result.y0)/step);
         if(ix<0||iy<0||ix>=double(w)||iy>=double(h))return false;
+        if(result.islandFootprint.count({int64_t(std::floor(x/RoiResult::fringeSpacing)),int64_t(std::floor(y/RoiResult::fringeSpacing))}))return true;
         auto value=result.mask[size_t(iy)*w+size_t(ix)];
         if(value==4)return result.fringeFootprint.count({int64_t(std::floor(x/RoiResult::fringeSpacing)),int64_t(std::floor(y/RoiResult::fringeSpacing))})!=0;
         return value!=0;
@@ -552,6 +621,15 @@ void refreshRoiStatistics(const std::vector<Point>& points,RoiResult& result,dou
         double ix=std::floor((x+RoiResult::fringeSpacing*.5-result.x0)/step),iy=std::floor((y+RoiResult::fringeSpacing*.5-result.y0)/step);
         if(ix<0||iy<0||ix>=double(w)||iy>=double(h)||result.mask[size_t(iy)*w+size_t(ix)]!=4)continue;
         result.area+=RoiResult::fringeSpacing*RoiResult::fringeSpacing;
+        outline(x,y,RoiResult::fringeSpacing);
+    }
+    for(const auto& key:result.islandFootprint) {
+        double x=key[0]*RoiResult::fringeSpacing,y=key[1]*RoiResult::fringeSpacing;
+        double ix=std::floor((x+.05-result.x0)/step),iy=std::floor((y+.05-result.y0)/step);
+        if(ix<0||iy<0||ix>=double(w)||iy>=double(h))continue;
+        auto value=result.mask[size_t(iy)*w+size_t(ix)];
+        if(value&&!(value==4&&!result.fringeFootprint.count(key)))continue;
+        result.area+=.01;
         outline(x,y,RoiResult::fringeSpacing);
     }
     result.valid=true;

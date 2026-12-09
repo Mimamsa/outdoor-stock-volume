@@ -403,7 +403,10 @@ Cloud processCloud(const QString& path,size_t displayLimit,const DenoiseOptions&
         if(result.walls&&result.ground.valid&&wallSettings.connectGaps&&result.walls->runs.size()>=2) {
             // 初步 ROI 只提供牆線補接的單側料堆支撐；推估牆加入後重新計算最終 ROI。
             // Preliminary ROI supplies one-sided pile evidence; recompute the final ROI after adding inferred walls.
-            preliminaryRoi=std::make_shared<RoiResult>(extractPileRoi(reduced,roiSettings,result.walls.get()));
+            // 牆線單側支撐維持保守核心，避免最終側坡／坡腳恢復改變既有牆補接。
+            // Preserve conservative wall evidence independently of final measured-flank recovery.
+            auto wallRoiSettings=roiSettings;wallRoiSettings.recoverMeasuredBoundary=false;
+            preliminaryRoi=std::make_shared<RoiResult>(extractPileRoi(reduced,wallRoiSettings,result.walls.get()));
             std::vector<Point> support;size_t count=0;
             if(preliminaryRoi->valid) {
                 for(const auto& p:reduced)if(p.z>=roiSettings.minHeight&&preliminaryRoi->contains(p))++count;
@@ -414,6 +417,7 @@ Cloud processCloud(const QString& path,size_t displayLimit,const DenoiseOptions&
             refineInferredWallContacts(reduced,*result.walls);
             result.wallFilteredCount=reduced.size();
         }
+        if(wallSettings.enabled&&result.ground.valid){refineWallResiduals(reduced,*result.walls);result.wallFilteredCount=reduced.size();}
         // Preserve complete measurements for ground/wall inference first. Then
         // reject detached voxel-scale speckle before final ROI/completion.
         if(denoise.enabled&&denoise.componentFilter&&denoise.denseComponentsOnly&&
@@ -430,7 +434,7 @@ Cloud processCloud(const QString& path,size_t displayLimit,const DenoiseOptions&
             result.roi=std::make_shared<RoiResult>();
             if(!result.ground.valid)result.roi->error="ROI 需要有效的地面歸零座標；保留完整結果";
             else {
-                if(preliminaryRoi&&result.walls->inferredCount==0&&result.componentDenoise.removedCount==0)*result.roi=*preliminaryRoi;
+                if(preliminaryRoi&&!roiSettings.recoverMeasuredBoundary&&result.walls->inferredCount==0&&result.componentDenoise.removedCount==0)*result.roi=*preliminaryRoi;
                 else *result.roi=extractPileRoi(reduced,roiSettings,result.walls.get());
                 if(result.roi->valid&&roiSettings.excludeObjects)excludeRigidObjects(reduced,*result.roi,roiSettings.keepHeight);
                 if(result.roi->valid) {
@@ -440,6 +444,14 @@ Cloud processCloud(const QString& path,size_t displayLimit,const DenoiseOptions&
                     if(settings.enabled) {
                         result.completion=std::make_shared<CompletionResult>(completePile(reduced,*result.roi,result.walls.get(),settings));
                         if(result.completion->valid) {
+                            // 稀疏支點與細補償使用同一逐點成員，避免模型採用後量測又被裁掉。
+                            // Keep the exact sparse observations used by fine completion through final cropping.
+                            for(const auto* group:{&result.completion->sparseMeasurements,&result.completion->recoveredIslandMeasurements})for(const auto& p:*group){
+                                result.roi->islandPoints.insert({p.x,p.y,p.z});
+                                result.roi->islandFootprint.insert({int64_t(std::floor(p.x/.1)),int64_t(std::floor(p.y/.1))});
+                            }
+                            if(!result.completion->sparseMeasurements.empty()||!result.completion->recoveredIslandMeasurements.empty())refreshRoiStatistics(reduced,*result.roi,roiSettings.keepHeight);
+                            recoverMeasuredSurfaceIslands(reduced,*result.roi,*result.completion,result.walls.get(),roiSettings.keepHeight);
                             result.localFill=sample(result.completion->local,displayLimit);
                             result.modelFill=sample(result.completion->model,displayLimit);
                             if(settings.validate)result.completionValidation=std::make_shared<CompletionValidation>(validatePileCompletion(reduced,*result.roi,result.walls.get(),settings));

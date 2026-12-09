@@ -7,10 +7,12 @@
 #include "completion.h"
 #include "completion_tiles.h"
 #include "small_gaps.h"
+#include "sparse_constraints.h"
 #include "large_gaps.h"
 #include "wall_seams.h"
 #include "roi.h"
 #include "objects.h"
+#include "object_completion.h"
 #include "walls.h"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
@@ -59,6 +61,7 @@ struct Shape {
     Eigen::Matrix<double,6,1> p; // center x/y, log radii, angle, log height.
     int type=0;
     double loss=1e300;
+    double ceiling=1e300; // 實測高位支撐的水平頂；未啟用時不截頂。 / Supported horizontal top, otherwise uncapped.
     /**
      * @brief 依形狀參數計算指定 XY 的先驗高度，橢圓域外為 0。 / Evaluate prior height from shape parameters, returning zero outside the ellipse.
      * @param[in] x 查詢 X 座標（m）。 / Query X coordinate (m).
@@ -71,7 +74,7 @@ struct Shape {
         double r2=u*u+v*v;
         if(r2>=1)return 0;
         double h=type==0?1-std::sqrt(r2):type==1?std::sqrt(1-r2):1-r2;
-        return std::exp(p[5])*h;
+        return std::min(ceiling,std::exp(p[5])*h);
     }
 };
 /** @brief 可接受形狀假說、頂高敏感度與穩健誤差。 / Accepted shape hypotheses, peak sensitivity and robust error. */
@@ -79,9 +82,10 @@ struct Fit {std::vector<Shape> alternatives;double median=0,lo=0,hi=0;QString er
 /**
  * @brief 以穩健損失擬合多個料堆形狀，檢查高度、寬度與方位支撐。 / Robustly fit mound alternatives and validate height, extent and angular support.
  * @param[in] all 實測料面支點（m），內部限制擬合樣本數。 / Measured surface anchors (m), internally capped for fitting.
+ * @param[in] mode 允許的頂部形狀候選。 / Permitted top-shape candidates.
  * @return 可用形狀、擬合誤差與頂高敏感度；不適用時附 error。 / Accepted shapes, fit error and peak sensitivity; error if unsupported.
  */
-Fit fitShapes(const std::vector<Anchor>& all) {
+Fit fitShapes(const std::vector<Anchor>& all,CompletionTopMode mode) {
     Fit result;
     if(all.size()<100){result.error="有效料面支點不足 100 格，暫不補償";return result;}
     std::vector<Anchor> data;
@@ -119,8 +123,9 @@ Fit fitShapes(const std::vector<Anchor>& all) {
      */
     auto cost=[&](const Shape& m){double sum=0;for(const auto& a:data){double r=std::abs(m.height(a.x,a.y)-a.z);sum+=r<=.75?.5*r*r:.75*(r-.375);}return sum/data.size();};
     std::vector<Shape> models;
-    for(int type=0;type<3;++type)for(int start=0;start<3;++start) {
-        Shape m;m.type=type;Eigen::Vector2d center=start==0?highCenter:start==1?mean:(highCenter+mean)*.5;
+    const int first=mode==CompletionTopMode::Flat?1:0,last=mode==CompletionTopMode::Pointed?1:2;
+    for(int variant=first;variant<last;++variant)for(int type=0;type<3;++type)for(int start=0;start<3;++start) {
+        Shape m;m.type=type;if(variant)m.ceiling=quantile(zs,.99);Eigen::Vector2d center=start==0?highCenter:start==1?mean:(highCenter+mean)*.5;
         m.p<<center.x(),center.y(),std::log(std::max(2.,radius0*1.15)),std::log(std::max(2.,radius1*1.15)),angle,std::log(z95*(type==0?1.5:1.15));clamp(m);m.loss=cost(m);
         Eigen::Matrix<double,6,1> step;step<<span*.06,span*.06,.13,.13,.12,.13;
         for(int iteration=0;iteration<70;++iteration) {
@@ -172,9 +177,18 @@ Fit fitShapes(const std::vector<Anchor>& all) {
     // 保留各種同樣能解釋量測的形狀；模型差異是敏感度，不是機率信賴區間。
     // Comparable fits provide shape sensitivity, never statistical confidence.
     result.lo=1e300;result.hi=0;
-    for(const auto& m:result.alternatives){result.lo=std::min(result.lo,std::exp(m.p[5]));result.hi=std::max(result.hi,std::exp(m.p[5]));}
+    for(const auto& m:result.alternatives){result.lo=std::min(result.lo,std::min(m.ceiling,std::exp(m.p[5])));result.hi=std::max(result.hi,std::min(m.ceiling,std::exp(m.p[5])));}
     return result;
 }
+}
+
+QString completionTopModeName(CompletionTopMode mode) {
+    switch(mode) {
+    case CompletionTopMode::Automatic:return "自動";
+    case CompletionTopMode::Pointed:return "尖頂（不截頂）";
+    case CompletionTopMode::Flat:return "平頂（實測高度截頂）";
+    }
+    return "未知模式";
 }
 
 /**
@@ -190,10 +204,11 @@ Fit fitShapes(const std::vector<Anchor>& all) {
 CompletionResult completePile(const std::vector<Point>& points,const RoiResult& roi,const WallReport* walls,const CompletionOptions& o) {
     CompletionResult result;
     if(!o.enabled){result.error="補償已停用";return result;}
+    if(o.topMode!=CompletionTopMode::Automatic&&o.topMode!=CompletionTopMode::Pointed&&o.topMode!=CompletionTopMode::Flat){result.error="無效補償頂部模式";return result;}
     if(!roi.valid){result.error="補償需要有效料堆 ROI";return result;}
     if(!std::isfinite(o.spacing)||o.spacing<.15||o.spacing>1||!std::isfinite(o.maxExtrapolation)||o.maxExtrapolation<1||o.maxExtrapolation>40||!std::isfinite(o.surfaceTension)||o.surfaceTension<0||o.surfaceTension>2||!std::isfinite(o.sectionStraightening)||o.sectionStraightening<0||o.sectionStraightening>1||!std::isfinite(o.reposeAngle)||o.reposeAngle<0||(o.reposeAngle>0&&o.reposeAngle<5)||o.reposeAngle>65||o.maxCells<100||o.maxCells>1000000){result.error="無效補償參數";return result;}
     for(const auto& p:points)if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)||std::abs(double(p.x))>1e10||std::abs(double(p.y))>1e10){result.error="補償座標無效";return result;}
-    auto anchors=anchorsFor(points,roi,o.spacing);result.anchors=anchors.size();auto fit=fitShapes(anchors);result.fitMedianError=fit.median;
+    auto anchors=anchorsFor(points,roi,o.spacing);result.anchors=anchors.size();auto fit=fitShapes(anchors,o.topMode);result.fitMedianError=fit.median;
     if(fit.alternatives.empty()){result.error=fit.error;return result;}
     if(o.repose&&(o.reposeAngle>0||fit.median>.5*o.spacing)) {
         result.measuredRepose=estimateReposeAngle(points,roi,walls);
@@ -209,6 +224,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
     // smoothing residuals around a potentially inflated prior.
     result.appliedTension=o.surfaceTension*std::clamp((fit.median-.5*o.spacing)/(2*o.spacing),0.,1.);
     result.modelName=best.type==0?"橢圓錐":best.type==1?"橢圓圓頂":"橢圓拋物面";
+    if(best.ceiling<1e299){result.modelName+="（實測高位平頂）";result.flatTopHeight=best.ceiling;}
     double a=std::exp(best.p[2]),b=std::exp(best.p[3]),c=std::cos(best.p[4]),s=std::sin(best.p[4]);
     double rx=std::hypot(a*c,b*s),ry=std::hypot(a*s,b*c),step=o.spacing;
     double xmin=std::max(best.p[0]-rx,double(roi.low.x)-o.maxExtrapolation),xmax=std::min(best.p[0]+rx,double(roi.high.x)+o.maxExtrapolation);
@@ -478,6 +494,28 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
         if(i<w||!active[i-w])result.boundary.push_back({float(x),float(y),float(x+step),float(y)});
         if(i+w>=n||!active[i+w])result.boundary.push_back({float(x),float(y+step),float(x+step),float(y+step)});
     }
+    if(best.ceiling<1e299) {
+        for(auto* group:{&result.local,&result.model})for(auto& p:*group)p.z=float(std::min(double(p.z),best.ceiling));
+    }
+    RoiResult fineRoi=roi;
+    if(o.smallGaps)constrainSparseSurface(points,fineRoi,result,step,
+        /** @cond LOCAL_CALLBACKS
+         * @brief 限制稀疏支點及補密於有效曲面域，不越牆、物件、地面或未知區。
+         * Restrict sparse support and densification to the active surface without crossing barriers.
+         * @param[in] p 候選量測或補點（m）。 / Candidate observation or estimate (m).
+         * @return 通過有效域及實際高度檢查。 / True for a valid domain and actual height.
+         * @endcond */
+        [&](const Point& p){int j=index(p.x,p.y);if(j<0)return false;size_t i=size_t(j);
+            return active[i]&&!wall[i]&&!rejected[i]&&p.z>=.25&&
+                !(std::isfinite(observed[i])&&observed[i]<.25)&&
+                !roi.excludesNeighbor(p.x,p.y)&&(!roi.objects||!roi.objects->blocksXY(p.x,p.y))&&
+                (!walls||(!walls->isWallPoint(p)&&!walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)));},
+        /** @cond LOCAL_CALLBACKS
+         * @brief 新補密點遵守高度範圍及平頂。 / Densified estimates respect height limits and flat tops.
+         * @param[in] p 新補點（m）。 / New estimate (m).
+         * @return 高度是否可接受。 / Whether height is acceptable.
+         * @endcond */
+        [&](const Point& p){return p.z<=result.peakHigh+std::max(.5,fit.median*3)&&p.z<=best.ceiling;});
     if(o.smallGaps) {
         /**
          * @cond LOCAL_CALLBACKS
@@ -508,9 +546,9 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
             if(walls&&(walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)||walls->isWallPoint(p)))return false;
             int j=index(p.x,p.y);
             if(j>=0&&active[size_t(j)])return true;
-            return !modelDominated&&roi.contains(p);
+            return !modelDominated&&fineRoi.contains(p);
         };
-        runFineCompletion(points,roi,result,2.,FineCompletionStage::Small,
+        runFineCompletion(points,fineRoi,result,2.,FineCompletionStage::Small,
             /** @cond LOCAL_CALLBACKS
              * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
              * @param[in] source 分塊量測（m）。 / Tile observations (m).
@@ -566,7 +604,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
             return p.z<=result.peakHigh+std::max(.5,fit.median*3)&&
                 (!walls||(!walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)&&!walls->isWallPoint(p)));
         };
-        runFineCompletion(points,roi,result,o.maxExtrapolation, FineCompletionStage::Large,
+        runFineCompletion(points,fineRoi,result,o.maxExtrapolation, FineCompletionStage::Large,
             /** @cond LOCAL_CALLBACKS
              * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
              * @param[in] source 分塊量測（m）。 / Tile observations (m).
@@ -596,7 +634,7 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
             // checks the actual interpolated 3-D segment against finite walls.
             return rejected[k]==1||(std::isfinite(observed[k])&&observed[k]<.25);
         };
-        runFineCompletion(points,roi,result,4.,FineCompletionStage::Seam,
+        runFineCompletion(points,fineRoi,result,4.,FineCompletionStage::Seam,
             /** @cond LOCAL_CALLBACKS
              * @brief 對凍結的分塊支撐執行當前細補償。 / Run the current fine stage on frozen tile support.
              * @param[in] source 分塊量測（m）。 / Tile observations (m).
@@ -608,6 +646,45 @@ CompletionResult completePile(const std::vector<Point>& points,const RoiResult& 
              */
             [&](const std::vector<Point>& source,const RoiResult& region,CompletionResult& target){completeWallSeams(source,region,*walls,target,blocked);});
     }
+    // 細補償也遵守同一平頂假設；量測保持原值。 / Fine estimates share the cap; observations stay fixed.
+    if(best.ceiling<1e299) {
+        for(auto* group:{&result.local,&result.model})for(auto& p:*group)p.z=float(std::min(double(p.z),best.ceiling));
+        for(auto& range:result.modelHeightRange){range[0]=float(std::min(double(range[0]),best.ceiling));range[1]=float(std::min(double(range[1]),best.ceiling));}
+    }
+    if(best.ceiling<1e299&&walls) {
+        std::vector<Point> local,model;std::vector<std::array<float,2>> ranges;
+        for(const auto& p:result.local)if(!walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)&&!walls->isWallPoint(p))local.push_back(p);
+        for(size_t i=0;i<result.model.size();++i){const auto& p=result.model[i];
+            if(walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)||walls->isWallPoint(p))continue;
+            model.push_back(p);ranges.push_back(result.modelHeightRange[i]);
+        }
+        result.local.swap(local);result.model.swap(model);result.modelHeightRange.swap(ranges);
+    }
+    if(o.smallGaps) {
+        // 先保留真實小片，再判斷輸出孔洞，避免補面占格後讓小片失去恢復機會。
+        // Restore real fragments before output holes are filled, preserving their recovery opportunity.
+        result.valid=true;
+        recoverMeasuredSurfaceIslands(points,fineRoi,result,walls,.15);
+        std::set<std::array<float,3>> sparseKeys;
+        for(const auto& p:result.sparseMeasurements)sparseKeys.insert({p.x,p.y,p.z});
+        for(const auto& p:points)if(fineRoi.islandPoints.count({p.x,p.y,p.z})&&!roi.islandPoints.count({p.x,p.y,p.z})&&!sparseKeys.count({p.x,p.y,p.z}))result.recoveredIslandMeasurements.push_back(p);
+    }
+    if(o.smallGaps)completeEnclosedSurfaceHoles(points,fineRoi,result,
+        /** @cond LOCAL_CALLBACKS
+         * @brief 最終孔洞仍須符合粗域、距離、硬屏障、有限牆及平頂限制。
+         * Final holes retain coarse-domain, distance, barrier, finite-wall and flat-top limits.
+         * @param[in] p 候選調和補點（m）。 / Candidate harmonic estimate (m).
+         * @return 是否允許保留。 / Whether retention is allowed.
+         * @endcond */
+        [&](const Point& p){int j=index(p.x,p.y);if(j<0)return false;size_t i=size_t(j);
+            // 封閉洞若已有相容量測，可由凍結邊界取代不相容的解析先驗；硬拒絕仍保留。
+            // Compatible observations inside enclosed holes may override a poor analytic prior, never hard vetoes.
+            bool supportedCell=active[i]||(std::isfinite(observed[i])&&observed[i]>=.25&&std::abs(p.z-observed[i])<=.6);
+            return supportedCell&&!wall[i]&&!rejected[i]&&p.z<=best.ceiling&&
+                p.z<=result.peakHigh+std::max(.5,fit.median*3)&&!roi.excludesNeighbor(p.x,p.y)&&
+                (!roi.objects||!roi.objects->blocksXY(p.x,p.y))&&
+                (!walls||(!walls->isWallPoint(p)&&!walls->blocksSurface(supportCenter.x(),supportCenter.y(),p)));});
+    if(o.objectOcclusions)completeObjectOcclusions(points,fineRoi,walls,result);
     result.valid=true;return result;
 }
 

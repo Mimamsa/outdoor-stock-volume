@@ -24,12 +24,17 @@ struct Point { float x,y,z; float intensity=std::numeric_limits<float>::quiet_Na
 /** @brief 原座標地面 Z=aX+bY+c；公尺，RMSE 為法向距離。 / Source ground plane and orthogonal RMSE in meters. */
 struct GroundPlane {
     bool valid=false;
+    /** @brief 弱低位擬合被具多數支撐的主要量測層取代。 / A majority-supported dominant layer replaced a weak low fit. */
+    bool dominantLayer=false;
+    /** @brief 弱支撐平面以同一代表點集合的較強支撐候選取代，維持下方點限制。 / A better-supported candidate replaces a weak fit on the same bank, retaining below-plane limits. */
+    bool supportRefined=false;
     double a=0,b=0,c=0,rmse=0,supportRatio=0,belowRatio=0;
     size_t candidates=0,inliers=0;
     QString error;
 };
 /** @brief 由每個 1 m XY 格的低位代表點做受坡度限制的穩健平面估計。
  * Robust plane estimation on spatially balanced low representatives, assuming approximately Z-up input.
+ * 弱支撐可重比同組代表；主要量測層需獨立較強證據。 / Weak support can recheck the same bank; dominant-layer substitution requires independent stronger evidence.
  * Returns invalid when support is insufficient; does not infer ground hidden by a pile.
  * @param[in] points 完整來源點雲（m），保留供幾何限制，不受預覽抽樣影響。 / Full source cloud (m), retained for geometric constraints and independent of preview sampling.
  * @return 地面係數與支撐誤差；無足夠支撐時 valid=false 並附 error。 / Plane and support statistics; invalid with error when unsupported.

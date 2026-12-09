@@ -12,10 +12,12 @@
 #include "volume.h"
 #include "ply_export.h"
 #include <QMessageBox>
+#include <QInputDialog>
 #include <QSaveFile>
 #include <QImage>
 #include <iomanip>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
@@ -50,7 +52,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
     QOpenGLBuffer buffers[4];
     std::shared_ptr<Cloud> cloud;
     int counts[4]{};
-    bool showLocal=true,showModel=true,photoMode=false;
+    bool showLocal=true,showModel=true,photoMode=false,pileOnly=false;
     bool ready=false,dirty=false,resourcesLive=false;
     QMetaObject::Connection contextCleanupConnection;
     QString error;
@@ -173,7 +175,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
             }
             p.setPen(Qt::white);
         }
-        if(cloud&&cloud->roi&&cloud->roi->valid) {
+        if(!pileOnly&&cloud&&cloud->roi&&cloud->roi->valid) {
             for(int pane=0;pane<2;++pane) {
                 int left=pane?width()/2:0,w=pane?width()-left:width()/2;
                 p.save();p.setClipRect(left,50,w,height()-50);p.setPen(QPen(QColor(255,215,65),2));
@@ -193,7 +195,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
                 p.setPen(QColor(255,215,65));
             }
         }
-        if(cloud&&cloud->walls&&!cloud->walls->strips.empty()) {
+        if(!pileOnly&&cloud&&cloud->walls&&!cloud->walls->strips.empty()) {
             p.save();p.setClipRect(0,50,width()/2,height()-50);p.setPen(QPen(QColor(255,90,215),1));
             /**
              * @cond LOCAL_CALLBACKS
@@ -210,7 +212,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
             for(const auto& e:cloud->walls->outlines)p.drawLine(project(e[0],e[1],e[2]),project(e[3],e[4],e[5]));
             p.restore();
         }
-        if(cloud&&cloud->walls&&cloud->walls->inferredCount) {
+        if(!pileOnly&&cloud&&cloud->walls&&cloud->walls->inferredCount) {
             for(int pane=0;pane<2;++pane) {
                 int left=pane?width()/2:0,w=pane?width()-left:width()/2;
                 p.save();p.setClipRect(left,50,w,height()-50);p.setPen(QPen(QColor(255,90,90),2,Qt::DashLine));
@@ -230,7 +232,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
                 p.restore();
             }
         }
-        if(cloud&&cloud->roi&&cloud->roi->objects&&!cloud->roi->objects->candidates.empty()) {
+        if(!pileOnly&&cloud&&cloud->roi&&cloud->roi->objects&&!cloud->roi->objects->candidates.empty()) {
             const auto& objects=*cloud->roi->objects;
             for(int pane=0;pane<2;++pane) {
                 int left=pane?width()/2:0,w=pane?width()-left:width()/2;
@@ -251,7 +253,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
                 p.restore();
             }
         }
-        if(cloud&&cloud->completion) {
+        if(!pileOnly&&cloud&&cloud->completion) {
             const auto& fill=*cloud->completion;
             if(fill.valid) {
                 for(int pane=0;pane<2;++pane) {
@@ -273,7 +275,7 @@ class Viewer:public QOpenGLWidget,protected QOpenGLFunctions_3_3_Core {
                 }
             }
         }
-        if(!photoMode)for(int pane=0;pane<2;++pane)drawCoordinateAxes(p,pane);
+        if(!photoMode&&!pileOnly)for(int pane=0;pane<2;++pane)drawCoordinateAxes(p,pane);
         if(!photoMode&&!cloud)p.drawText(rect(),Qt::AlignCenter,"開啟 PLY 點雲以比較處理前後");
     }
     /** @brief 在兩側標示實際原點與公尺制軸長，並提供固定位置的方向指示。
@@ -445,6 +447,11 @@ public:
      * 無回傳值；輸出為上述原地資料更新或物件／繪圖狀態變更。 / No return value; output is the in-place data or object/rendering state update described above.
      */
     void setFillVisibility(bool local,bool model){showLocal=local;showModel=model;update();}
+    /** @brief 切換雙窗輔助線顯示，不影響點雲與處理結果。
+     * Toggle overlays in both panes without changing clouds or processing results.
+     * @param enabled true 隱藏輔助線。 / True hides overlays.
+     */
+    void setPileOnly(bool enabled){pileOnly=enabled;update();}
     /**
      * @brief 切換拍照模式，控制文字與座標標記顯示。 / Toggle photo mode controlling text and coordinate annotations.
      * @param[in] enabled true 啟用拍照模式，隱藏文字與座標標記。 / True enables photo mode hiding text and coordinate annotations.
@@ -492,10 +499,12 @@ int main(int argc,char** argv) {
     QCoreApplication::setApplicationName("Outdoor Stock Volume");
     QCommandLineParser parser;parser.setApplicationDescription("室外料堆點雲：密度自適應去雜點、ROI、表面補償與體積（座標單位：公尺）");parser.addHelpOption();
     parser.addOption({"smoke-test","自動關閉視窗以驗證 GL 釋放：loaded 或 loading","mode","loaded"});
+    parser.addOption({"no-object-occlusions","停用機械遮擋下的獨立料面／地面重建"});
     parser.addOption({"no-wall-seams","停用靠牆實測／模型接縫補償"});
     parser.addOption({"no-large-gaps","停用封閉大缺口曲面補償"});
-    parser.addOption({"no-small-gaps","停用 0.1 m 局部小缺口補償"});
+    parser.addOption({"no-small-gaps","停用 0.1 m 小缺口、稀疏料面約束與最終封閉孔洞補償"});
     parser.addOption({"no-completion","停用料堆表面補償"});
+    parser.addOption({"completion-mode","補償頂部模式：auto 自動、pointed 尖頂、flat 平頂；GUI 未指定時於載入前詢問","mode","auto"});
     parser.addOption({"no-repose","停用實測安息角的柔性側坡上限"});
     parser.addOption({"repose-angle","側坡上限參考角（度，5..65；0 由實測側坡估計）","degrees","0"});
     parser.addOption({"fill-spacing","補點 XY 間距（m，0.15..1）","meters","0.25"});
@@ -551,7 +560,11 @@ int main(int argc,char** argv) {
     roi.coreRadius=parser.value("roi-core-radius").toDouble(&coreOk);
     roi.bridgeDistance=parser.value("roi-bridge").toDouble(&bridgeOk);
     if(!heightOk||!bridgeOk||!coreOk||!std::isfinite(roi.coreRadius)||roi.coreRadius<0||roi.coreRadius>5||!std::isfinite(roi.minHeight)||roi.minHeight<roi.keepHeight||!std::isfinite(roi.bridgeDistance)||roi.bridgeDistance<0||roi.bridgeDistance>5){std::cerr<<"Invalid ROI height or bridge radius\n";return 1;}
-    CompletionOptions fill;fill.enabled=!parser.isSet("no-completion");fill.validate=parser.isSet("validate-completion");fill.smallGaps=!parser.isSet("no-small-gaps");fill.largeGaps=!parser.isSet("no-large-gaps");fill.wallSeams=!parser.isSet("no-wall-seams");
+    CompletionOptions fill;fill.enabled=!parser.isSet("no-completion");fill.validate=parser.isSet("validate-completion");fill.smallGaps=!parser.isSet("no-small-gaps");fill.largeGaps=!parser.isSet("no-large-gaps");fill.wallSeams=!parser.isSet("no-wall-seams");fill.objectOcclusions=!parser.isSet("no-object-occlusions");
+    QString completionMode=parser.value("completion-mode");
+    if(completionMode=="pointed")fill.topMode=CompletionTopMode::Pointed;
+    else if(completionMode=="flat")fill.topMode=CompletionTopMode::Flat;
+    else if(completionMode!="auto"){std::cerr<<"Invalid completion mode: use auto, pointed or flat\n";return 1;}
     bool spacingOk=false,distanceOk=false;fill.spacing=parser.value("fill-spacing").toDouble(&spacingOk);fill.maxExtrapolation=parser.value("fill-max-distance").toDouble(&distanceOk);
     if(!spacingOk||!distanceOk||!std::isfinite(fill.spacing)||fill.spacing<.15||fill.spacing>1||!std::isfinite(fill.maxExtrapolation)||fill.maxExtrapolation<1||fill.maxExtrapolation>40){std::cerr<<"Invalid completion parameters\n";return 1;}
     bool tensionOk=false;fill.surfaceTension=parser.value("fill-tension").toDouble(&tensionOk);
@@ -560,6 +573,14 @@ int main(int argc,char** argv) {
     if(!sectionsOk||!std::isfinite(fill.sectionStraightening)||fill.sectionStraightening<0||fill.sectionStraightening>1){std::cerr<<"Invalid section straightening\n";return 1;}
     fill.repose=!parser.isSet("no-repose");bool reposeOk=false;fill.reposeAngle=parser.value("repose-angle").toDouble(&reposeOk);
     if(!reposeOk||!std::isfinite(fill.reposeAngle)||fill.reposeAngle<0||(fill.reposeAngle>0&&fill.reposeAngle<5)||fill.reposeAngle>65){std::cerr<<"Invalid repose angle\n";return 1;}
+    if(!check&&!smokeTest&&fill.enabled&&!parser.isSet("completion-mode")) {
+        const QStringList choices{completionTopModeName(CompletionTopMode::Automatic),completionTopModeName(CompletionTopMode::Pointed),completionTopModeName(CompletionTopMode::Flat)};
+        bool accepted=false;
+        QString choice=QInputDialog::getItem(nullptr,"選擇料面補償方式","尖頂：允許缺測堆頂向上延伸\n平頂：依高位量測限制推估頂高\n自動：由量測擬合選擇",choices,0,false,&accepted);
+        if(!accepted)return 0;
+        int selected=choices.indexOf(choice);
+        fill.topMode=selected==1?CompletionTopMode::Pointed:selected==2?CompletionTopMode::Flat:CompletionTopMode::Automatic;
+    }
     QStringList files;
     for(const auto& path:parser.positionalArguments()) {
         QFileInfo info(path);
@@ -574,10 +595,13 @@ int main(int argc,char** argv) {
             if(c.error.isEmpty()&&alignGround) {
                 const auto& g=c.ground;
                 if(g.valid)std::cout<<"  ground: Z = "<<g.a<<" X + "<<g.b<<" Y + "<<g.c<<"; support "<<g.inliers<<"/"<<g.candidates<<"; below "<<g.belowRatio<<"; RMSE "<<g.rmse<<" m; normalized to Z=0\n";
-                else std::cout<<"  ground unavailable: "<<g.error.toStdString()<<"\n";
+                if(g.valid&&g.supportRefined)std::cout<<"  ground selection: stronger low representatives replaced a weak downward-biased fit\n";
+                if(g.valid&&g.dominantLayer)std::cout<<"  ground representatives: dominant measured layer replaced weak low-quantile fit\n";
+                if(!g.valid)std::cout<<"  ground unavailable: "<<g.error.toStdString()<<"\n";
             }
             if(c.walls) {
                 std::cout<<"  walls: "<<c.walls->wallCount<<" segments; "<<c.walls->seedPatches<<" seed patches; contact fragments "<<c.walls->contactFragments<<"; removed "<<c.walls->removedCount<<"; retained "<<c.wallFilteredCount<<" points; inferred links "<<c.walls->inferredCount<<" ("<<c.walls->inferredLength<<" m)";
+                if(c.walls->residualRemovedCount)std::cout<<"; residual refinement "<<c.walls->residualRemovedCount<<" points / "<<c.walls->capFragments<<" thin cap patches";
                 if(!c.walls->error.isEmpty())std::cout<<"; "<<c.walls->error.toStdString();
                 std::cout<<"\n";
             }
@@ -585,7 +609,8 @@ int main(int argc,char** argv) {
                 if(c.roi->valid)std::cout<<"  ROI: "<<c.roi->pointCount<<" points; area "<<c.roi->area<<" m2; unmeasured "<<c.roi->missingArea<<" m2; contact cells recovered "<<c.roi->contactCells<<"; seed cells "<<c.roi->seedCells<<"; core radius "<<c.roi->usedCoreRadius<<" m"<<(c.roi->coreAdapted?" (adapted)":"")<<"\n";
                 else std::cout<<"  ROI unavailable: "<<c.roi->error.toStdString()<<"\n";
                 if(c.roi->neighborExcludedCells)std::cout<<"  ROI neighbor exclusion: "<<c.roi->neighborRemovedCells<<" ROI cells removed; "<<c.roi->neighborExcludedCells<<" forbidden cells; elevated threshold "<<c.roi->neighborHeightThreshold<<" m\n";
-                if(c.roi->lowCells)std::cout<<"  ROI low-height recovery: "<<c.roi->lowCells<<" measured cells\n";
+                if(!c.roi->islandPoints.empty())std::cout<<"  ROI measured surface islands: "<<c.roi->islandPoints.size()<<" restored observations\n";
+                if(c.roi->lowCells)std::cout<<"  ROI measured-boundary recovery: "<<c.roi->lowCells<<" measured cells\n";
                 if(!c.roi->fringePoints.empty())std::cout<<"  ROI fine boundary: "<<c.roi->fringePoints.size()<<" measured points / "<<c.roi->fringeFootprint.size()<<" fine cells\n";
             }
             if(c.roi&&c.roi->objects) {
@@ -597,7 +622,11 @@ int main(int argc,char** argv) {
             }
             if(c.completion) {
                 const auto& f=*c.completion;
-                if(f.valid)std::cout<<"  completion: "<<f.modelName.toStdString()<<"; anchors "<<f.anchors<<"; median fit error "<<f.fitMedianError<<" m; local "<<f.local.size()<<"; model "<<f.model.size()<<"; enclosed model fill "<<f.enclosedModelCells<<"; small gaps "<<f.smallGapLocalPoints<<" local + "<<f.smallGapModelPoints<<" model; large gaps "<<f.largeGapPatches<<" patches / "<<f.largeGapPoints<<" points; wall seam "<<f.wallSeamPoints<<" points; unknown "<<f.unknownCells<<"; peak hypotheses "<<f.peakLow<<".."<<f.peakHigh<<" m; applied tension "<<f.appliedTension<<"; section straightening "<<fill.sectionStraightening<<"\n";
+                if(f.sparseConstraintCells)std::cout<<"  sparse surface: "<<f.sparseConstraintCells<<" constrained cells; "<<f.sparseMeasurements.size()<<" retained observations; "<<f.sparseFillPoints<<" densified model points\n";
+                if(f.objectOcclusionPoints||f.objectOcclusionRejected)std::cout<<"  object occlusions: "<<f.objectOcclusionPoints<<" background model points; ground Z=0 "<<f.objectGroundPoints<<"; unknown fine cells "<<f.objectOcclusionRejected<<"\n";
+                if(f.finalHolePoints)std::cout<<"  final enclosed holes: "<<f.finalHolePatches<<" patches / "<<f.finalHolePoints<<" harmonic model points\n";
+                std::cout<<"  completion mode: "<<completionMode.toStdString()<<"\n";
+                if(f.valid)std::cout<<"  completion: "<<f.modelName.toStdString()<<"; anchors "<<f.anchors<<"; median fit error "<<f.fitMedianError<<" m; local "<<f.local.size()<<"; model "<<f.model.size()<<"; enclosed model fill "<<f.enclosedModelCells<<"; small gaps "<<f.smallGapLocalPoints<<" local + "<<f.smallGapModelPoints<<" model; large gaps "<<f.largeGapPatches<<" patches / "<<f.largeGapPoints<<" points; wall seam "<<f.wallSeamPoints<<" points; unknown "<<f.unknownCells<<"; peak hypotheses "<<f.peakLow<<".."<<f.peakHigh<<" m; flat top "<<f.flatTopHeight<<" m; applied tension "<<f.appliedTension<<"; section straightening "<<fill.sectionStraightening<<"\n";
                 if(f.valid&&(f.allocatedCells>fill.maxCells||f.fineTiles))std::cout<<"  completion resources: "<<f.activeCells<<" active / "<<f.allocatedCells<<" allocated coarse cells; fine tiles "<<f.fineTiles<<"\n";
                 else if(!f.valid)std::cout<<"  completion unavailable: "<<f.error.toStdString()<<"\n";
                 if(f.reposeApplied) {
@@ -610,6 +639,7 @@ int main(int argc,char** argv) {
             }
             if(c.completion&&!c.completion->wallSeamError.isEmpty())std::cout<<"  wall seams skipped: "<<c.completion->wallSeamError.toStdString()<<"\n";
             if(c.completion&&!c.completion->largeGapError.isEmpty())std::cout<<"  large gaps skipped: "<<c.completion->largeGapError.toStdString()<<"\n";
+            if(c.completion&&!c.completion->objectOcclusionError.isEmpty())std::cout<<"  object occlusions skipped: "<<c.completion->objectOcclusionError.toStdString()<<"\n";
             if(c.completion&&!c.completion->smallGapError.isEmpty())std::cout<<"  small gaps skipped: "<<c.completion->smallGapError.toStdString()<<"\n";
             if(c.volume) {
                 const auto& v=*c.volume;
@@ -631,19 +661,26 @@ int main(int argc,char** argv) {
     exportButton->setToolTip("匯出完整處理後實測與補償點（XYZ、強度），不受顯示點數與圖層開關影響");
     toolbar->addWidget(open);toolbar->addWidget(exportButton);toolbar->addWidget(reset);
     auto* localToggle=new QCheckBox("局部補點");auto* modelToggle=new QCheckBox("模型推估");localToggle->setChecked(true);modelToggle->setChecked(true);
+    auto* displayMode=new QComboBox;
+    displayMode->addItems({"點雲與輔助線","僅點雲"});
+    displayMode->setToolTip("兩種模式皆保留左側原始點雲與右側處理結果；切換輔助線與座標顯示");
     auto* photoToggle=new QCheckBox("拍照模式");
     photoToggle->setToolTip("只隱藏視窗內文字、世界原點座標軸與左下角方向圖；保留原始點雲、網格及所有輔助線框");
     auto* captureButton=new QPushButton("擷取照片");captureButton->setEnabled(false);
     captureButton->setToolTip("將當前左右視窗並列儲存為一張 PNG，保留視角、圖層與拍照模式設定");
-    toolbar->addWidget(localToggle);toolbar->addWidget(modelToggle);toolbar->addWidget(photoToggle);toolbar->addWidget(captureButton);status->setWordWrap(true);status->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);toolbar->addWidget(status,1);layout->addLayout(toolbar);
+    toolbar->addWidget(displayMode);toolbar->addWidget(localToggle);toolbar->addWidget(modelToggle);toolbar->addWidget(photoToggle);toolbar->addWidget(captureButton);status->setWordWrap(true);status->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);toolbar->addWidget(status,1);layout->addLayout(toolbar);
     auto* summaryRow=new QHBoxLayout;
     auto* summary=new QLabel("開啟 PLY 以檢視料堆與計算體積");summary->setWordWrap(true);summary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    summaryRow->addWidget(summary,1);
+    auto* completionModeLabel=new QLabel(fill.enabled?"補償："+completionTopModeName(fill.topMode):"補償：停用");
+    completionModeLabel->setToolTip("啟動時選定的頂部重建方式；體積與匯出使用此方式的完整補償結果");
+    summaryRow->addWidget(completionModeLabel);summaryRow->addWidget(summary,1);
     auto* detailToggle=new QToolButton;detailToggle->setText("詳細資訊");detailToggle->setCheckable(true);summaryRow->addWidget(detailToggle);layout->addLayout(summaryRow);
     auto* details=new QPlainTextEdit;details->setReadOnly(true);details->setMaximumHeight(150);details->hide();layout->addWidget(details);
     QObject::connect(detailToggle,&QToolButton::toggled,details,&QWidget::setVisible);
     auto* legend=new QLabel("<span style='color:#a07800'>黃：ROI</span>　<span style='color:#008b8b'>青：局部補點</span>　<span style='color:#bd6e00'>橙：模型推估</span>　<span style='color:#b53b96'>紫紅：牆面</span>　<span style='color:#c94040'>紅虛線：推估牆</span>　<span style='color:#198347'>綠框：排除物件</span>　淡藍虛線：模型範圍");legend->setWordWrap(true);layout->addWidget(legend);
     auto* viewer=new Viewer;layout->addWidget(viewer,1);
+    QObject::connect(displayMode,QOverload<int>::of(&QComboBox::currentIndexChanged),viewer,
+                     [viewer](int index){viewer->setPileOnly(index==1);});
     layout->addWidget(new QLabel("左鍵旋轉 · 右鍵／Shift＋左鍵平移 · 滾輪縮放 · 雙擊重設 · 左右共用視角與高度色階"));
     /**
      * @cond LOCAL_CALLBACKS
@@ -817,22 +854,30 @@ int main(int argc,char** argv) {
             info<<QString("點數：原始 %1 · 去雜點後 %2（移除 %3）· 降取樣後 %4 · 顯示 %5／%6").arg(qulonglong(c->originalCount)).arg(qulonglong(c->denoisedCount)).arg(qulonglong(c->noiseRemoved)).arg(qulonglong(c->reducedCount)).arg(qulonglong(c->before.size())).arg(qulonglong(c->after.size()));
             if(c->componentDenoise.attempted){const auto& d=c->componentDenoise;info<<QString("去牆後體素去雜點：移除 %1 體素點／%2 群 · 保留 %3 點 · 連通群 %4 · 其中表面離群點 %5").arg(qulonglong(d.removedCount)).arg(qulonglong(d.removedComponents)).arg(qulonglong(c->voxelFilteredCount)).arg(qulonglong(d.components)).arg(qulonglong(d.surfaceRemovedCount));if(!d.message.isEmpty())info<<d.message;}
             info<<(c->ground.valid?QString("地面：Z=0 m · RMSE %1 m").arg(c->ground.rmse,0,'f',3):"地面："+c->ground.error);
+            if(c->ground.supportRefined)info<<"地面選擇：同組低位代表點的較強支撐平面（弱擬合偏低檢查）";
+            if(c->ground.dominantLayer)info<<"地面代表點：主要量測層（低位雜層檢查後採用）";
             if(c->walls){const auto& w=*c->walls;info<<QString("牆面：%1 段 · 移除 %2 點 · 推估連接 %3 段／%4 m").arg(qulonglong(w.wallCount)).arg(qulonglong(w.removedCount)).arg(qulonglong(w.inferredCount)).arg(w.inferredLength,0,'f',1);if(!w.error.isEmpty())info<<w.error;}
+            if(c->walls&&c->walls->residualRemovedCount)info<<QString("補接後殘牆清理：%1 點 · 薄牆頂 %2 片").arg(qulonglong(c->walls->residualRemovedCount)).arg(qulonglong(c->walls->capFragments));
             if(c->roi){const auto& r=*c->roi;info<<(r.valid?QString("ROI：%1 點 · %2 m² · 無量測 %3 m²").arg(qulonglong(r.pointCount)).arg(r.area,0,'f',2).arg(r.missingArea,0,'f',2):"ROI："+r.error);
                 if(r.objects)info<<QString("物件排除：%1 個 · %2 點").arg(qulonglong(r.objects->candidates.size())).arg(qulonglong(r.objects->removedPoints));}
             if(c->roi)info<<QString("ROI 核心半徑：指定 %1 m · 實際 %2 m%3 · 可用種子 %4 格").arg(c->roi->requestedCoreRadius,0,'f',2).arg(c->roi->usedCoreRadius,0,'f',2).arg(c->roi->coreAdapted?"（小料堆自動調整）":"").arg(qulonglong(c->roi->eligibleSeedCells));
             if(c->roi&&c->roi->neighborExcludedCells)info<<QString("鄰堆分隔：移除 %1 個 ROI 格 · 禁止補償 %2 格 · 核心高度 %3 m").arg(qulonglong(c->roi->neighborRemovedCells)).arg(qulonglong(c->roi->neighborExcludedCells)).arg(c->roi->neighborHeightThreshold,0,'f',2);
-            if(c->roi&&c->roi->lowCells)info<<QString("低矮料面恢復：%1 個量測格").arg(qulonglong(c->roi->lowCells));
+            if(c->roi&&!c->roi->islandPoints.empty())info<<QString("微小料面恢復：%1 個實測點").arg(qulonglong(c->roi->islandPoints.size()));
+            if(c->roi&&c->roi->lowCells)info<<QString("量測邊界恢復：%1 個量測格").arg(qulonglong(c->roi->lowCells));
             if(c->roi&&!c->roi->fringePoints.empty())info<<QString("細緻坡腳恢復：%1 個實測點 · %2 個 0.1 m 細格").arg(qulonglong(c->roi->fringePoints.size())).arg(qulonglong(c->roi->fringeFootprint.size()));
             if(c->completion){const auto& f=*c->completion;
+                info<<"補償模式："+completionTopModeName(fill.topMode);
                 if(f.valid){info<<QString("補償：局部 %1 點 · 模型 %2 點 · %3 · 擬合誤差 %4 m · 頂高假說 %5–%6 m（推估）").arg(qulonglong(f.local.size())).arg(qulonglong(f.model.size())).arg(f.modelName).arg(f.fitMedianError,0,'f',3).arg(f.peakLow,0,'f',2).arg(f.peakHigh,0,'f',2);
                     if(f.fineTiles||f.allocatedCells>fill.maxCells)info<<QString("補償格網：有效 %1／配置 %2 格 · 細補償 %3 塊").arg(qulonglong(f.activeCells)).arg(qulonglong(f.allocatedCells)).arg(qulonglong(f.fineTiles));
                     info<<QString("模型料面平直化：有效張力 %1／截面強度 %2").arg(f.appliedTension,0,'f',3).arg(fill.sectionStraightening,0,'f',2);
                     if(f.reposeApplied)info<<QString("安息角側坡上限：%1° · 過陡格 %2 · 平頂保留 %3 格 · 超限 RMS %4 → %5").arg(f.reposeAngle,0,'f',2).arg(qulonglong(f.reposeSlopeCells)).arg(qulonglong(f.reposeTopCells)).arg(f.reposeExcessBefore,0,'f',4).arg(f.reposeExcessAfter,0,'f',4);
                     else if(!f.reposeNote.isEmpty())info<<"安息角重建："+f.reposeNote;
+                    if(f.sparseConstraintCells)info<<QString("稀疏料面約束：%1 格 · 保留 %2 個實測點 · 補密 %3 點").arg(qulonglong(f.sparseConstraintCells)).arg(qulonglong(f.sparseMeasurements.size())).arg(qulonglong(f.sparseFillPoints));
+                    if(f.objectOcclusionPoints||f.objectOcclusionRejected)info<<QString("機械遮擋補償：%1 點（地面歸零 %2 點）· 未知 %3 格").arg(qulonglong(f.objectOcclusionPoints)).arg(qulonglong(f.objectGroundPoints)).arg(qulonglong(f.objectOcclusionRejected));
+                    if(f.finalHolePoints)info<<QString("最終封閉孔洞：%1 處 · 補密 %2 點").arg(qulonglong(f.finalHolePatches)).arg(qulonglong(f.finalHolePoints));
                     info<<QString("小缺口：局部 %1／模型 %2 點 · 大缺口 %3 處／%4 點（%5 m²）· 靠牆接縫 %6 點 · 主模型留白 %7 格 · 封閉模型補格 %8").arg(qulonglong(f.smallGapLocalPoints)).arg(qulonglong(f.smallGapModelPoints)).arg(qulonglong(f.largeGapPatches)).arg(qulonglong(f.largeGapPoints)).arg(f.largeGapArea,0,'f',2).arg(qulonglong(f.wallSeamPoints)).arg(qulonglong(f.unknownCells)).arg(qulonglong(f.enclosedModelCells));
                 }else info<<"未補償："+f.error;
-                for(const auto& error:{f.smallGapError,f.largeGapError,f.wallSeamError})if(!error.isEmpty())info<<error;
+                for(const auto& error:{f.smallGapError,f.largeGapError,f.wallSeamError,f.objectOcclusionError})if(!error.isEmpty())info<<error;
             }
             if(c->volume&&c->volume->valid){const auto& v=*c->volume;
                 summary->setText(QString("<b>料堆體積 %1 m³</b>　有點面積 %2 m²　均高 %3 m　｜　0.1 m 柵格 · 地面 Z=0").arg(v.volume,0,'f',2).arg(v.coveredArea,0,'f',2).arg(v.meanHeight,0,'f',2));
@@ -853,7 +898,7 @@ int main(int argc,char** argv) {
             if(!c->ground.valid)notices<<"無有效地面";
             if(c->roi&&!c->roi->valid)notices<<"ROI 失敗";
             if(c->completion&&!c->completion->valid)notices<<"補償未完成";
-            if(c->completion&&(!c->completion->smallGapError.isEmpty()||!c->completion->largeGapError.isEmpty()||!c->completion->wallSeamError.isEmpty()))notices<<"部分補償略過";
+            if(c->completion&&(!c->completion->smallGapError.isEmpty()||!c->completion->largeGapError.isEmpty()||!c->completion->wallSeamError.isEmpty()||!c->completion->objectOcclusionError.isEmpty()))notices<<"部分補償略過";
             if(!notices.isEmpty())status->setText(status->text()+" · "+notices.join("／")+"（詳見詳細資訊）");
             details->setPlainText(info.join("\n"));
         }
